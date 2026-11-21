@@ -11,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # still name them; any other value is refused.
 LOOPBACK = '127.0.0.1'
 EMBED_MODEL = 'nomic-embed-text'
+# Spoken replies: the one allowlisted text-to-speech model, served by
+# services/tts.py, and the voice Open WebUI uses until a user picks another.
+TTS_MODEL = 'pocket-tts'
+TTS_VOICE = 'alba'
 
 
 def loopback_url(value):
@@ -70,6 +74,7 @@ class Settings:
     ollama: str
     webui: str
     gateway: str
+    tts: str
     service_key: str
     active: int
     waiting: int
@@ -114,6 +119,7 @@ class Settings:
         return cls(mode, backend, f'coder-{mode}:latest', upstream, ollama,
                    f"http://127.0.0.1:{positive(e, 'WEBUI_PORT', 3000)}",
                    f"http://127.0.0.1:{positive(e, 'GATEWAY_PORT', 8787)}",
+                   f"http://127.0.0.1:{positive(e, 'TTS_PORT', 8788)}",
                    e.get('GATEWAY_SERVICE_KEY', ''),
                    positive(e, 'QUEUE_ACTIVE', 1), positive(e, 'QUEUE_WAITING', 32),
                    positive(e, 'QUEUE_PER_USER', 2), positive(e, 'QUEUE_WAIT_SECONDS', 300),
@@ -133,6 +139,7 @@ class Settings:
         import shlex
         values = dict(INFERENCE_BACKEND=self.backend, CHAT_MODEL=self.model,
                       INFERENCE_BASE_URL=self.upstream, GATEWAY_BASE_URL=self.gateway,
+                      TTS_BASE_URL=self.tts, TTS_MODEL=TTS_MODEL, TTS_VOICE=TTS_VOICE,
                       OLLAMA_BASE_URL=self.ollama, EMBED_MODEL=EMBED_MODEL,
                       WEBUI_HOST=LOOPBACK, BRAVE_MCP_HOST=LOOPBACK, MODEL_CONTEXT=self.context,
                       LLAMA_ARG_CTX_CHECKPOINTS=self.ctx_checkpoints, LLAMA_ARG_CACHE_RAM=self.cache_ram,

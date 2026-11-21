@@ -14,7 +14,7 @@ This is not legal advice, and no software is compliant on its own: an organizati
 | **Secure software development.** EO 14028; OMB M-22-18 and M-23-16; NIST SP 800-218 (SSDF) | Software producers attest to secure development practices; agencies expect an SBOM and a vulnerability reporting channel. Under M-23-16, open-source software an agency obtains freely and directly, and no-cost, publicly available proprietary software, need no attestation. | Every upstream component is pinned: Open WebUI by version, the Brave server and its 96 dependencies by `services/brave-mcp/package-lock.json` (sha512 each), acp-bridge by commit (checked before building), Whisper by SHA-256 per file. `setup.sh` writes a CycloneDX 1.6 SBOM (`build/sbom.cdx.json`). [SECURITY.md](../SECURITY.md) gives a private reporting channel. Unit tests cover the gateway; `doctor.sh` checks the installed configuration. | Its own review of the SBOM with its scanning tools, and its patch cadence. |
 | **Controlled Unclassified Information.** NIST SP 800-171; CMMC (DFARS 252.204-7012/7021, phased in from 2025-11-10) | Contractors protect CUI on their systems with the 800-171 controls; CMMC Level 2 assessments verify them. | Data never leaves the host: models run locally, local mode listens only on the loopback addresses, and data/logs are owner-only. In server mode, the audit logs and login settings below support the access control, audit and identification families. | The host system's 800-171 controls: FIPS-validated encryption in transit and at rest, MFA, configuration management and incident response. |
 | **FedRAMP** | Authorization for cloud services agencies use. | Doesn't apply to the stack itself: it is software an organization runs on its own machines, not a cloud service. | If the server runs in a cloud, that cloud (IaaS) needs an authorization at the right impact level. |
-| **Federal records.** Federal Records Act; NARA schedules | AI prompts and outputs can be federal records and must follow the agency's records schedule. | Open WebUI keeps chats until a user or admin deletes them. Agent conversations are deleted after `LLM_SESSION_RETENTION_DAYS` (default 30; 0 deletes on close). Voice recordings are deleted once transcribed, and the transcript stays in the chat. | Set retention to match the records schedule. Back up or export `data/` where records must be kept. |
+| **Federal records.** Federal Records Act; NARA schedules | AI prompts and outputs can be federal records and must follow the agency's records schedule. | Open WebUI keeps chats until a user or admin deletes them. Agent conversations are deleted after `LLM_SESSION_RETENTION_DAYS` (default 30; 0 deletes on close). Voice recordings are deleted once transcribed, and the transcript stays in the chat. The audio and text Open WebUI saves for each reply read aloud are deleted a minute after it plays, and whatever is left when the stack stops. | Set retention to match the records schedule. Back up or export `data/` where records must be kept. |
 | **Privacy.** Privacy Act; E-Government Act (PIAs) | Assess systems that handle personal information. | No telemetry, analytics, update checks or sharing in any component ([privacy.md](privacy.md)). Search queries carry no code or identifiers. The audit logs hold account IDs, and Open WebUI's also names, email addresses and source IPs; both are owner-only. | PIA, and a SORN where one applies. |
 | **Accessibility.** Section 508 | ICT the agency uses must be accessible. | No conformance report (ACR/VPAT) exists for this project. The IDE agents run inside Xcode, Android Studio and VS Code, whose ACRs come from their vendors. | Its own 508 evaluation of Open WebUI. |
 | **Cryptography.** FIPS 140-3 | Sensitive data in transit and at rest is protected with validated modules. | Local mode has no network traffic between components (loopback only). Server mode terminates TLS at the reverse proxy, and login cookies are sent over HTTPS only. Open WebUI hashes passwords with bcrypt, which isn't a FIPS-approved algorithm. | Run the proxy on an OS in FIPS mode. Sign users in through the organization's identity provider so no passwords are stored here (see [Identity](#identity-sign-in-and-sessions)). Use full-disk encryption. |
@@ -22,7 +22,7 @@ This is not legal advice, and no software is compliant on its own: an organizati
 
 ## Models
 
-Every model that runs by default comes from a U.S. developer. Licenses as reported by each model's own metadata in Ollama and recorded in the SBOM.
+Every model that runs by default comes from a U.S. developer, except Pocket TTS, from Kyutai, a nonprofit AI research lab in Paris. Licenses as reported by each model's own metadata in Ollama or on Hugging Face, and recorded in the SBOM.
 
 | Model | Role | Developer | License | Runs by default |
 |---|---|---|---|---|
@@ -32,6 +32,9 @@ Every model that runs by default comes from a U.S. developer. Licenses as report
 | `nomic-embed-text` | Embeddings for document search | Nomic AI | Apache-2.0 | Yes |
 | `starcoder2:3b` | Allowlisted for autocomplete, which is off | BigCode (Hugging Face and ServiceNow) | BigCode OpenRAIL-M | No |
 | Whisper small (`Systran/faster-whisper-small`) | Speech-to-text in Open WebUI | OpenAI; CTranslate2 conversion by SYSTRAN | MIT | Yes (voice input) |
+| Pocket TTS without voice cloning (`kyutai/pocket-tts-without-voice-cloning`) | Spoken replies in Open WebUI | Kyutai | CC BY 4.0, with Kyutai's prohibited uses | Yes (spoken replies) |
+
+Pocket TTS's weights are CC BY 4.0, credited to Kyutai. Its terms prohibit voice impersonation or cloning without consent and presenting generated speech as real recordings; this version can't clone a voice. The 19 voices installed are precomputed from these recordings: VCTK corpus (University of Edinburgh, CSTR; CC BY 4.0) for `anna`, `azelma`, `charles`, `eponine`, `eve`, `fantine`, `george`, `jane`, `mary`, `michael`, `paul` and `vera`; Alba McKenna (CC BY 4.0) for `alba`; and CC0, needing no credit, for `bill_boerst`, `caro_davy`, `peter_yearsley`, `stuart_bell` (voice-zero) and `javert`, `marius` (Unmute voice donations), as listed in Kyutai's `tts-voices` repository. Kyutai's two voices from non-commercial datasets (`cosette`, `jean`) aren't installed.
 
 Adding a model requires explicit approval ([hard rule 1](../AGENTS.md#hard-rules)). The derived `coder-*` models only set a context size on their base model (`PARAMETER num_ctx` in their Modelfiles); they aren't fine-tuned and their weights are the base model's.
 
@@ -48,6 +51,7 @@ This repository is Apache-2.0. The software `setup.sh` installs keeps its own li
 | Brave Search MCP server 2.1.4 | MIT |
 | acp-bridge 0.9.2 | MIT; the patched build keeps it (NOTICE) |
 | faster-whisper, CTranslate2 | MIT |
+| Pocket TTS 4.0.1 (`pocket-tts`) | MIT |
 | Their Python and npm dependencies | Per package in `build/sbom.cdx.json`; some Python packages' metadata names no license. |
 | The Rust crates compiled into acp-bridge | Listed in the SBOM with their checksums but no license, because `Cargo.lock` doesn't record licenses. |
 
@@ -99,10 +103,10 @@ What the stack provides toward each control. The organization's own controls (po
 | SC-28 Protection at rest | Owner-only files; full-disk encryption is the organization's. |
 | SI-2 Flaw remediation | Pinned versions upgraded through `.env` and `setup.sh` (the venv is rebuilt on a version change); private vulnerability reporting ([SECURITY.md](../SECURITY.md)). |
 | SI-4 System monitoring | The audit logs; `doctor.sh` exits non-zero on any failed check. |
-| SI-7 Software and information integrity | SHA-256 pins for Whisper, sha512 for every npm package, a commit check before acp-bridge is built, a hash stamp for each Modelfile and patch, model digests in the SBOM. |
+| SI-7 Software and information integrity | SHA-256 pins for Whisper and Pocket TTS, sha512 for every npm package, a commit check before acp-bridge is built, a hash stamp for each Modelfile and patch, model digests in the SBOM. |
 | SI-10 Input validation | The gateway accepts only known request fields, the configured model, text and inline PNG/JPEG/WebP images within size limits, and never fetches a URL. |
 | SI-11 Error handling | Clients get generic errors ("Inference failed or response limit exceeded"); backend details stay out of responses. |
-| SI-12 Information retention | Retention settings for agent conversations, voice recordings and jobs (`QUEUE_RETENTION_SECONDS`, in memory only). |
+| SI-12 Information retention | Retention settings for agent conversations, voice recordings, saved spoken replies and jobs (`QUEUE_RETENTION_SECONDS`, in memory only). |
 | SI-15 Output filtering | Search queries are filtered in code before they leave; web search tools that aren't Brave-backed (such as Android Studio's Gemini search) are removed from every request. |
 | SR-3, SR-4, SR-11 Supply chain | Allowlist, pinned and hash-checked components, excluded bundled models, lockfile, SBOM with provenance (acp-bridge's patches are listed as such). |
 

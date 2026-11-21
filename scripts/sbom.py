@@ -1,6 +1,6 @@
 """CycloneDX 1.6 SBOM of what setup.sh installed here: Open WebUI's Python
 packages, the Brave MCP server's npm packages, acp-bridge (its pinned commit,
-our patches, its crates), the Ollama models and the Whisper model.
+our patches, its crates), the Ollama models, the Whisper model and Pocket TTS.
 
 Run by setup.sh with Open WebUI's venv Python (so it sees those packages);
 standard library only. Deterministic -- no timestamp or random serial -- so a
@@ -117,16 +117,19 @@ def ollama(base):
     return out
 
 
-def whisper():
-    pins = os.environ.get('WHISPER_SHA256', '')
+def pinned_model(prefix, supplier, license_id):
+    """A Hugging Face model setup.sh downloaded file by file: <prefix>_REPO,
+    _REVISION and _SHA256 (from runtime.sh) in the environment."""
+    pins = os.environ.get(prefix + '_SHA256', '')
     if not pins:
         return []
+    repo = os.environ[prefix + '_REPO']
     files = [line.split() for line in pins.splitlines() if line.strip()]
-    return [{'type': 'machine-learning-model', 'bom-ref': 'hf:' + os.environ['WHISPER_REPO'],
-             'name': os.environ['WHISPER_REPO'], 'version': os.environ['WHISPER_REVISION'],
-             'supplier': {'name': 'SYSTRAN (CTranslate2 build of OpenAI Whisper small)'},
-             'licenses': [{'license': {'id': 'MIT'}}],
-             'components': [{'type': 'file', 'bom-ref': 'hf:' + os.environ['WHISPER_REPO'] + '/' + f, 'name': f,
+    return [{'type': 'machine-learning-model', 'bom-ref': 'hf:' + repo,
+             'name': repo, 'version': os.environ[prefix + '_REVISION'],
+             'supplier': {'name': supplier},
+             'licenses': [{'license': {'id': license_id}}],
+             'components': [{'type': 'file', 'bom-ref': 'hf:' + repo + '/' + f, 'name': f,
                              'hashes': [{'alg': 'SHA-256', 'content': h}]} for h, f in files]}]
 
 
@@ -140,7 +143,11 @@ def main(out):
     lock = ROOT / 'build/brave-mcp/package-lock.json'
     if lock.exists():
         components += npm_packages(lock)
-    components += acp_bridge() + ollama(os.environ.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434')) + whisper()
+    components += acp_bridge() + ollama(os.environ.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434'))
+    components += pinned_model('WHISPER', 'SYSTRAN (CTranslate2 build of OpenAI Whisper small)', 'MIT')
+    # The weights are CC BY 4.0; the voices' recordings are CC0 or CC BY 4.0
+    # (credits in docs/compliance.md).
+    components += pinned_model('TTS', 'Kyutai (Pocket TTS, without voice cloning)', 'CC-BY-4.0')
     components.sort(key=lambda c: (c['type'], c['name'].lower(), c.get('version', '')))
     for c in components:
         if not c.get('licenses'):

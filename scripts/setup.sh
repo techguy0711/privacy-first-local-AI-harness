@@ -86,7 +86,7 @@ EOF
   fi
 fi
 
-# uv (step 5) and, with a Brave key, Node (step 5c) are checked up front too,
+# uv (step 5) and, with a Brave key, Node (step 5d) are checked up front too,
 # so a missing one stops setup before the model downloads.
 if ! command -v uv >/dev/null 2>&1; then
   err "'uv' is not installed (needed to install Open WebUI natively). This script will not auto-install it."
@@ -305,8 +305,11 @@ fi
 # (PDF_EXTRACT_IMAGES, off), so it is never installed: hard rule 1.
 UV_EXCLUDES="$(mktemp)"
 printf 'rapidocr\nrapidocr-onnxruntime\n' > "$UV_EXCLUDES"
-log "Installing open-webui==$OPEN_WEBUI_VERSION without rapidocr (no-op if already installed)..."
-uv pip install --python "$VENV_DIR/bin/python" --excludes "$UV_EXCLUDES" "open-webui==$OPEN_WEBUI_VERSION"
+# pocket-tts (spoken replies, services/tts.py) is resolved together with
+# Open WebUI, so it can't move any of Open WebUI's dependencies; at 0.12.3
+# it adds no package of its own.
+log "Installing open-webui==$OPEN_WEBUI_VERSION without rapidocr, and pocket-tts==$POCKET_TTS_VERSION (no-op if already installed)..."
+uv pip install --python "$VENV_DIR/bin/python" --excludes "$UV_EXCLUDES" "open-webui==$OPEN_WEBUI_VERSION" "pocket-tts==$POCKET_TTS_VERSION"
 rm -f "$UV_EXCLUDES"
 # faster-whisper (voice input) bundles Silero's voice-activity model. It is
 # not on the allowlist and never loaded (stack.sh keeps WHISPER_VAD_FILTER
@@ -339,7 +342,30 @@ else
   mv "$WHISPER_TMP" "$WHISPER_DIR"
 fi
 
-# ---------- 5c. Brave Search MCP server (only with BRAVE_API_KEY) ----------
+# ---------- 5c. Text-to-speech model (Open WebUI spoken replies) ----------
+# Same as 5b: fetched once from the pinned commit and checked file by file
+# (pins in runtime.sh); services/tts.py only reads the folder.
+if tts_model_ok; then
+  log "Pocket TTS (spoken replies) already in data/tts/"
+else
+  log "Downloading Pocket TTS for spoken replies (~340 MB, $TTS_REPO at ${TTS_REVISION:0:7})..."
+  TTS_TMP="$TTS_DIR.partial"
+  rm -rf "$TTS_TMP"
+  while read -r _ file; do
+    mkdir -p "$TTS_TMP/$(dirname "$file")"
+    curl -fL --progress-bar --retry 3 --proto '=https' -o "$TTS_TMP/$file" \
+      "https://huggingface.co/$TTS_REPO/resolve/$TTS_REVISION/$file"
+  done <<<"$TTS_SHA256"
+  if ! tts_model_ok "$TTS_TMP"; then
+    rm -rf "$TTS_TMP"
+    err "The downloaded Pocket TTS files don't match the pinned SHA-256 hashes in scripts/runtime.sh -- not using them."
+    exit 1
+  fi
+  rm -rf "$TTS_DIR"
+  mv "$TTS_TMP" "$TTS_DIR"
+fi
+
+# ---------- 5d. Brave Search MCP server (only with BRAVE_API_KEY) ----------
 # Installed here with npm ci from services/brave-mcp/package-lock.json: every
 # package at an exact version, checked against its sha512, no install scripts.
 # stack.sh then starts it with node and never contacts the npm registry, as
@@ -614,6 +640,7 @@ fi
 # acp-bridge and its crates, the models with their digests), for supply-chain
 # review. Rewritten only when something changed.
 if SBOM_MSG="$(WHISPER_REPO="$WHISPER_REPO" WHISPER_REVISION="$WHISPER_REVISION" WHISPER_SHA256="$WHISPER_SHA256" \
+  TTS_REPO="$TTS_REPO" TTS_REVISION="$TTS_REVISION" TTS_SHA256="$TTS_SHA256" \
   "$VENV_DIR/bin/python" -I "$REPO_ROOT/scripts/sbom.py" "$REPO_ROOT/build/sbom.cdx.json")"; then
   log "SBOM: $SBOM_MSG"
 else

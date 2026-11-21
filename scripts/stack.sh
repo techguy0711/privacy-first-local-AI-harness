@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# up | down | status for the inference gateway, Open WebUI and Brave (Ollama runs separately).
+# up | down | status for the inference gateway, the speech service, Open WebUI
+# and Brave (Ollama runs separately).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,10 +42,27 @@ chmod 700 "$RUN_DIR" "$LOG_DIR" "$REPO_ROOT/data"
 WEBUI_PID_FILE="$RUN_DIR/openwebui.pid"
 BRAVE_PID_FILE="$RUN_DIR/brave-mcp.pid"
 GATEWAY_PID_FILE="$RUN_DIR/gateway.pid"
+TTS_PID_FILE="$RUN_DIR/tts.pid"
 
 is_running() {
   local pid_file="$1"
   [[ -f "$pid_file" ]] && kill -0 "$(cat "$pid_file")" 2>/dev/null
+}
+
+# Voice recordings and saved spoken replies (audio and text) in Open WebUI's
+# cache. services/voice_cleanup.py deletes them while Open WebUI runs; this
+# clears what a failed transcription, or a stop before a reply's minute was
+# up, left behind. Run only while Open WebUI is down, so nothing is in use.
+clear_voice_files() {
+  find "$REPO_ROOT/data/openwebui/cache/audio/transcriptions" "$REPO_ROOT/data/openwebui/cache/audio/speech" \
+    -type f -delete 2>/dev/null || true
+}
+
+# What setup.sh installs for spoken replies: the pocket-tts package in Open
+# WebUI's venv and the model in data/tts/ (doctor.sh checks the hashes).
+tts_installed() {
+  [[ -f "$TTS_DIR/languages/english/model.safetensors" ]] \
+    && "$REPO_ROOT/.venv/openwebui/bin/python" -c 'import importlib.util as u, sys; sys.exit(u.find_spec("pocket_tts") is None)' 2>/dev/null
 }
 
 start_openwebui() {
@@ -68,10 +86,8 @@ start_openwebui() {
   if [[ ! -f "$WHISPER_DIR/model.bin" ]]; then
     echo "WARNING: voice input won't work until ./scripts/setup.sh downloads its model (data/whisper/)" >&2
   fi
-  # Recordings that failed transcriptions left behind (nothing is in flight
-  # while Open WebUI is down). New ones are deleted by services/voice_cleanup.py
-  # (installed by set_webui_defaults).
-  find "$REPO_ROOT/data/openwebui/cache/audio/transcriptions" -type f -delete 2>/dev/null || true
+  # services/voice_cleanup.py (installed by set_webui_defaults) deletes new ones.
+  clear_voice_files
   echo "Starting Open WebUI on $WEBUI_HOST:$WEBUI_PORT..."
   (
     # `open-webui serve` is a Click CLI with its own --host/--port flags
@@ -110,9 +126,17 @@ start_openwebui() {
     # never contacts the Hugging Face Hub; any other model name would need a
     # download, which HF_HUB_OFFLINE refuses. VAD stays off: it would load
     # Silero's model, bundled with faster-whisper and not on the allowlist.
-    # Spoken replies use the browser's own voices (docs/privacy.md).
     export AUDIO_STT_ENGINE='' WHISPER_MODEL="$WHISPER_DIR" WHISPER_VAD_FILTER=false
-    export AUDIO_TTS_ENGINE=''
+    # Spoken replies: Pocket TTS through services/tts.py on loopback, which
+    # Open WebUI calls as an OpenAI-style speech server with the service key.
+    # Each user can pick another of its voices in Settings > Audio. Until
+    # setup.sh has installed it, the browser's own voices read replies.
+    if tts_installed; then
+      export AUDIO_TTS_ENGINE=openai AUDIO_TTS_OPENAI_API_BASE_URL="$TTS_BASE_URL/v1" \
+        AUDIO_TTS_OPENAI_API_KEY="$GATEWAY_SERVICE_KEY" AUDIO_TTS_MODEL="$TTS_MODEL" AUDIO_TTS_VOICE="$TTS_VOICE"
+    else
+      export AUDIO_TTS_ENGINE=''
+    fi
     # One utterance per paragraph: per sentence (the default, "punctuation")
     # paused after every sentence while the reply was still being written.
     export AUDIO_TTS_SPLIT_ON=paragraphs
@@ -213,7 +237,8 @@ start_openwebui() {
 #   what Open WebUI does for models without one: only admins see it.
 # - services/voice_cleanup.py as an active event function (Admin Settings >
 #   Functions): Open WebUI keeps every voice recording and its transcript,
-#   and this deletes them as soon as they are transcribed.
+#   and every spoken reply's audio and text, and this deletes recordings as
+#   soon as they are transcribed and spoken replies a minute after they play.
 # Open WebUI's own (async) APIs are used so the schema matches the pinned
 # version, and only those fields change. Importing Open WebUI empties
 # STATIC_DIR and refills it from the frontend build, so it gets a scratch
@@ -272,7 +297,7 @@ async def voice_cleanup():
     if function is None:
         admin = await Users.get_super_admin_user()
         form = FunctionForm(id=function_id, name='Delete voice recordings', content=content,
-                            meta=FunctionMeta(description='Deletes each voice recording once it is transcribed'))
+                            meta=FunctionMeta(description='Deletes voice recordings once transcribed, and saved spoken replies a minute after they play'))
         function = await Functions.insert_new_function(admin.id if admin else '', 'event', form)
     if function.content != content or not function.is_active:
         await Functions.update_function_by_id(function_id, {'content': content, 'is_active': True})
@@ -300,9 +325,9 @@ PYEOF
     fi
   fi
   if [[ "$out" != *'voice cleanup: ok'* ]]; then
-    echo "WARNING: could not install the voice-recording cleanup in Open WebUI, so recordings are kept; see logs/openwebui.log" >&2
+    echo "WARNING: could not install the voice-recording cleanup in Open WebUI, so recordings and spoken replies are kept; see logs/openwebui.log" >&2
   else
-    echo "Voice recordings: deleted as soon as they are transcribed"
+    echo "Voice recordings: deleted as soon as they are transcribed; spoken replies: a minute after they play"
   fi
 }
 
@@ -322,6 +347,32 @@ start_inference() {
       exit 1
     fi
   fi
+}
+
+# services/tts.py, on 127.0.0.1 only. It gets only what it needs, not the rest
+# of .env, and reads only data/tts/ (HF_HUB_OFFLINE too, in case anything in
+# Pocket TTS asks the Hugging Face Hub). The model loads on the first spoken
+# reply, not here.
+start_tts() {
+  if ! tts_installed; then
+    echo "WARNING: spoken replies use the browser's voices until ./scripts/setup.sh installs Pocket TTS (data/tts/)" >&2
+    return
+  fi
+  if is_running "$TTS_PID_FILE"; then
+    echo "Speech service already running (pid $(cat "$TTS_PID_FILE"))"
+    return
+  fi
+  echo "Starting the speech service (Pocket TTS) on ${TTS_BASE_URL#http://}..."
+  nohup env -i PATH="$PATH" HOME="$HOME" MODE="$MODE" HF_HUB_OFFLINE=1 \
+    GATEWAY_SERVICE_KEY="$GATEWAY_SERVICE_KEY" TTS_PORT="${TTS_BASE_URL##*:}" TTS_DIR="$TTS_DIR" \
+    "$REPO_ROOT/.venv/openwebui/bin/python" -m services.tts >> "$LOG_DIR/tts.log" 2>&1 &
+  echo $! > "$TTS_PID_FILE"
+  sleep 1
+  if ! is_running "$TTS_PID_FILE"; then
+    echo "ERROR: the speech service exited right after starting; see logs/tts.log" >&2
+    exit 1
+  fi
+  echo "Speech service started (pid $(cat "$TTS_PID_FILE")); logs at logs/tts.log"
 }
 
 start_brave() {
@@ -391,23 +442,38 @@ case "${1:-}" in
       exit 1
     fi
     start_inference
+    start_tts
     start_openwebui
     start_brave
     set_webui_defaults
     printf '%s' "$current_hash" > "$RUN_DIR/stack.env.sha256"
     echo
     echo "Web UI: http://$WEBUI_HOST:$WEBUI_PORT/"
+    # Open WebUI's page reads the server's settings (the speech engine among
+    # them) only when it loads; a tab left open keeps the old ones.
+    echo "Reload any Open WebUI tab that was already open, so it picks up these settings."
     if [[ "$MODE" == "server" && -n "${SERVER_HOST:-}" ]]; then
       echo "Team URL (through the HTTPS proxy in docs/server.md): https://$SERVER_HOST/"
     fi
     ;;
   down)
+    webui_pid="$(cat "$WEBUI_PID_FILE" 2>/dev/null || true)"
     stop_proc "$GATEWAY_PID_FILE" "Inference gateway"
+    stop_proc "$TTS_PID_FILE" "Speech service"
     stop_proc "$WEBUI_PID_FILE" "Open WebUI"
     stop_proc "$BRAVE_PID_FILE" "Brave MCP server"
+    # Open WebUI exits within a moment of its signal; then nothing is in use.
+    for _ in $(seq 1 20); do kill -0 "${webui_pid:-0}" 2>/dev/null || break; sleep 0.5; done
+    clear_voice_files
+    echo "Voice recordings and saved spoken replies: deleted"
     ;;
   status)
     status_proc "$GATEWAY_PID_FILE" "Inference gateway"
+    if tts_installed; then
+      status_proc "$TTS_PID_FILE" "Speech service"
+    else
+      echo "Speech service: not installed (run ./scripts/setup.sh)"
+    fi
     status_proc "$WEBUI_PID_FILE" "Open WebUI"
     if [[ -z "${BRAVE_API_KEY:-}" ]]; then
       echo "Brave MCP server: disabled (no BRAVE_API_KEY set)"

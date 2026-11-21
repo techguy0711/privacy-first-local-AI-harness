@@ -21,7 +21,7 @@ Then run:
 ./scripts/setup.sh --editors
 ```
 
-Setup prepares the approved Ollama chat model, Nomic embeddings, the Whisper model for Open WebUI's voice input, the gateway, and editor configuration. Increase concurrency (`QUEUE_ACTIVE`, 1 by default) only after measuring the workload on the intended hardware.
+Setup prepares the approved Ollama chat model, Nomic embeddings, the Whisper model for Open WebUI's voice input, Pocket TTS for its spoken replies, the gateway, and editor configuration. Increase concurrency (`QUEUE_ACTIVE`, 1 by default) only after measuring the workload on the intended hardware.
 
 ## 2. Start and verify
 
@@ -30,7 +30,7 @@ Setup prepares the approved Ollama chat model, Nomic embeddings, the Whisper mod
 ./scripts/doctor.sh
 ```
 
-Ollama runs separately through its app or service. The stack script manages the gateway, Open WebUI, and optional Brave MCP server. Their logs are under `logs/`.
+Ollama runs separately through its app or service. The stack script manages the gateway, the speech service, Open WebUI, and optional Brave MCP server. Their logs are under `logs/`. The speech service reads replies aloud on the server's CPU, one paragraph at a time for all users (about 10× faster than real time on an Apple Silicon core), and holds about 1 GB of memory from the first reply read aloud.
 
 On Linux, `setup.sh` prints the `systemctl edit ollama.service` lines that give the Ollama service its memory settings (`OLLAMA_KV_CACHE_TYPE`, `OLLAMA_NUM_PARALLEL`, `LLAMA_ARG_CTX_CHECKPOINTS`, `LLAMA_ARG_CACHE_RAM`; defaults in `services/config.py`, overridable in `.env`), and `doctor.sh` checks the service has them. On a server with spare RAM and several users, raise `LLAMA_ARG_CACHE_RAM` so more conversations stay cached between turns.
 
@@ -123,7 +123,7 @@ docker compose -f server-test/compose.yaml up -d --build
 docker compose -f server-test/compose.yaml logs -f
 ```
 
-Building the image takes about 6 minutes, mostly downloading Ollama's Linux release for its CLI. The first start takes another 10 to 15 minutes: it installs Open WebUI (6.6 GB on Linux, 4.2 GB of it PyTorch's CUDA libraries) and downloads the Whisper model. It is ready when the log shows `Test server: https://localhost:8443/`. Later starts take about 15 seconds. The container and its volume use about 9 GB inside Colima's VM. Before chatting, run `ollama stop coder-local` if it is loaded: on 16 GB the two models don't fit in memory together (`coder-server` takes 7.1 GB).
+Building the image takes about 6 minutes, mostly downloading Ollama's Linux release for its CLI. The first start takes another 10 to 15 minutes: it installs Open WebUI (6.6 GB on Linux, 4.2 GB of it PyTorch's CUDA libraries) and downloads the Whisper and Pocket TTS models. It is ready when the log shows `Test server: https://localhost:8443/`. Later starts take about 15 seconds. The container and its volume use about 9 GB inside Colima's VM. Before chatting, run `ollama stop coder-local` if it is loaded: on 16 GB the two models don't fit in memory together (`coder-server` takes 7.1 GB).
 
 ### Use it
 
@@ -214,6 +214,7 @@ Edit settings in `.env`. [.env.example](../.env.example) lists every one; the tu
 | `OLLAMA_KV_CACHE_TYPE` | `q8_0` | Ollama's KV cache (the model's context memory) in 8 bits; `f16` or empty keeps Ollama's default. Applied by `setup.sh` with the `LLAMA_ARG_*` cache limits; restart Ollama afterwards |
 | `OLLAMA_NUM_PARALLEL` | `2` | Conversation slots per model, each with its own KV cache. Applied by `setup.sh` like the line above. On a shared server, raise it to keep more users' conversations cached, as memory allows. Requests beyond it wait inside Ollama, so a `QUEUE_ACTIVE` above it adds no concurrency |
 | `LLAMA_ARG_CACHE_RAM` | `512` | MiB of RAM for saved prompt states (llama-server's prompt cache); with `LLAMA_ARG_CTX_CHECKPOINTS` (`4`) |
+| `TTS_PORT` | `8788` | Port of the speech service for spoken replies, always on 127.0.0.1; only Open WebUI calls it, so the proxy doesn't route to it |
 | `GATEWAY_AUDIT_LOG` | on in server mode | One JSON line per request and per finished job in `logs/gateway-audit.log` (time, account, endpoint, model, outcome; no content). `0` turns it off |
 | `AUDIT_LOG_LEVEL` | `METADATA` in server mode | Open WebUI's audit log of sign-in attempts and changes, without bodies, in `data/openwebui/audit.log`. `NONE` turns it off |
 | `JWT_EXPIRES_IN` | `12h` in server mode | Login lifetime (Open WebUI's own default is `4w`) |

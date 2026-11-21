@@ -186,11 +186,118 @@ check_whisper_model() {
   fi
 }
 
+check_tts_model() {
+  # services/tts.py reads only this folder (and serves every voice in it), so
+  # a missing or altered file means no spoken replies, never a download.
+  local name="Spoken-reply model (Pocket TTS $POCKET_TTS_VERSION) installed, matching its pinned hashes" extra installed
+  if ! tts_model_ok; then
+    fail "$name" "missing or changed in data/tts/ -- run ./scripts/setup.sh"
+    return
+  fi
+  extra="$(cd "$TTS_DIR" && find languages/english/embeddings -type f -name '*.safetensors' \
+    | grep -vxF -f <(awk '{print $2}' <<<"$TTS_SHA256") | tr '\n' ' ')"
+  installed="$("$REPO_ROOT/.venv/openwebui/bin/python" -c 'import importlib.metadata as m; print(m.version("pocket-tts"))' 2>/dev/null)"
+  if [[ -n "$extra" ]]; then
+    fail "$name" "voices that aren't pinned: $extra-- delete them"
+  elif [[ "$installed" != "$POCKET_TTS_VERSION" ]]; then
+    fail "$name" "Open WebUI's venv has pocket-tts ${installed:-not installed} -- run ./scripts/setup.sh"
+  else
+    pass "$name"
+  fi
+}
+
+check_tts() {
+  # The speech service, and Open WebUI pointed at it, read from the running
+  # processes (they change only at a restart).
+  local name="Spoken replies through the local speech service" pid webui_pid env_tts env_webui problems=() voices kv
+  if ! tts_model_ok; then
+    skip "$name" "Pocket TTS not installed (run ./scripts/setup.sh)"
+    return
+  fi
+  pid="$(cat "$RUN_DIR/tts.pid" 2>/dev/null)"
+  if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    fail "$name" "the speech service is not running -- ./scripts/stack.sh down && ./scripts/stack.sh up"
+    return
+  fi
+  voices="$(curl -fsS --max-time 3 "$TTS_BASE_URL/health" 2>/dev/null \
+    | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d["voices"] if d["default_voice"] == sys.argv[1] else "no default voice")' "$TTS_VOICE" 2>/dev/null)"
+  [[ "$voices" == "$(grep -c '/embeddings/' <<<"$TTS_SHA256")" ]] || problems+=("health: ${voices:-no answer}")
+  # Started with env -i: offline, and none of .env's other secrets.
+  env_tts="$(ps eww -p "$pid" 2>/dev/null | tr ' ' '\n')"
+  grep -qx 'HF_HUB_OFFLINE=1' <<<"$env_tts" || problems+=("no HF_HUB_OFFLINE=1")
+  grep -qE '^(WEBUI_SECRET_KEY|BRAVE_API_KEY)=' <<<"$env_tts" && problems+=("has other .env secrets")
+  webui_pid="$(cat "$RUN_DIR/openwebui.pid" 2>/dev/null)"
+  env_webui="$(ps eww -p "${webui_pid:-0}" 2>/dev/null | tr ' ' '\n')"
+  for kv in AUDIO_TTS_ENGINE=openai "AUDIO_TTS_OPENAI_API_BASE_URL=$TTS_BASE_URL/v1" "AUDIO_TTS_VOICE=$TTS_VOICE"; do
+    grep -qxF -- "$kv" <<<"$env_webui" || problems+=("Open WebUI without $kv")
+  done
+  if [[ ${#problems[@]} -eq 0 ]]; then
+    pass "$name (${TTS_BASE_URL#http://}, $voices voices, default $TTS_VOICE)"
+  else
+    fail "$name" "${problems[*]} -- ./scripts/stack.sh down && ./scripts/stack.sh up"
+  fi
+}
+
+check_event_webhooks() {
+  # Admin Settings > Webhooks: Open WebUI posts its events to each URL there,
+  # and a spoken reply's event carries the first 300 characters of its text.
+  # They live in its database, so ENABLE_PERSISTENT_CONFIG=false keeps them.
+  local db="$REPO_ROOT/data/openwebui/webui.db" name="No event webhooks in Open WebUI (they send events out)" urls
+  if [[ ! -f "$db" ]]; then
+    skip "$name" "Open WebUI has no database yet (run ./scripts/stack.sh up)"
+    return
+  fi
+  urls="$(python3 -I - "$db" 2>/dev/null <<'PYEOF'
+import json, pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True)
+rows = {k: json.loads(v) for k, v in db.execute("SELECT key, value FROM config WHERE key IN ('events.webhooks', 'webhook_url')")}
+hooks = rows.get('events.webhooks') or []
+urls = [str(h['url']) for h in hooks if isinstance(h, dict) and h.get('enabled', True) and h.get('url')]
+urls += [str(rows['webhook_url'])] if rows.get('webhook_url') else []
+print(' '.join(urls) or 'none')
+PYEOF
+)"
+  [[ -n "${WEBHOOK_URL:-}" ]] && urls="${urls/none/} WEBHOOK_URL in .env"
+  case "$urls" in
+    none) pass "$name" ;;
+    '') fail "$name" "could not read data/openwebui/webui.db" ;;
+    *) fail "$name" "${urls# } -- remove them in Admin Settings > Webhooks" ;;
+  esac
+}
+
+check_user_audio_settings() {
+  # Each user's Settings > Audio, which no admin switch covers: the Kokoro.js
+  # (Browser) speech engine downloads Kokoro-82M (not on the allowlist) from
+  # huggingface.co into the browser and replaces the local voice; the Web API
+  # speech-to-text engine sends recordings to Google or Apple. Advisory.
+  local db="$REPO_ROOT/data/openwebui/webui.db" name="No users with audio settings that download models or send audio out (Settings > Audio)" found
+  if [[ ! -f "$db" ]]; then
+    skip "$name" "Open WebUI has no database yet (run ./scripts/stack.sh up)"
+    return
+  fi
+  found="$(python3 -I - "$db" 2>/dev/null <<'PYEOF'
+import json, pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True)
+kokoro = web = 0
+for (settings,) in db.execute('SELECT settings FROM user'):
+    audio = ((json.loads(settings or '{}') or {}).get('ui') or {}).get('audio') or {}
+    kokoro += (audio.get('tts') or {}).get('engine') == 'browser-kokoro'
+    web += (audio.get('stt') or {}).get('engine') == 'web'
+print(', '.join([f'{kokoro} on Kokoro.js (Browser) for speech'] * bool(kokoro) + [f'{web} on Web API for dictation'] * bool(web)) or 'none')
+PYEOF
+)"
+  case "$found" in
+    none) pass "$name" ;;
+    '') warn "$name" "could not read data/openwebui/webui.db" ;;
+    *) warn "$name" "users: $found -- each sets both engines back to Default in Settings > Audio" ;;
+  esac
+}
+
 check_voice_cleanup() {
-  # Open WebUI keeps every voice recording; stack.sh installs
-  # services/voice_cleanup.py as an event function that deletes each one once
-  # it is transcribed. Read-only look at Open WebUI's database.
-  local db="$REPO_ROOT/data/openwebui/webui.db" name="Voice recordings deleted once transcribed (Open WebUI function)" state old
+  # Open WebUI keeps every voice recording and spoken reply; stack.sh
+  # installs services/voice_cleanup.py as an event function that deletes
+  # them. Read-only look at Open WebUI's database.
+  local db="$REPO_ROOT/data/openwebui/webui.db" name="Voice recordings and spoken replies deleted (Open WebUI function)" state old
   if [[ ! -f "$db" ]]; then
     skip "$name" "Open WebUI has no database yet (run ./scripts/stack.sh up)"
     return
@@ -211,6 +318,11 @@ PYEOF
   old="$(find "$REPO_ROOT/data/openwebui/cache/audio/transcriptions" -type f -mmin +60 2>/dev/null | wc -l | tr -d ' ')"
   if [[ "$old" -gt 0 ]]; then
     warn "No voice recordings older than an hour" "$old file(s) in data/openwebui/cache/audio/transcriptions/ (failed transcriptions; deleted at the next one or at restart)"
+  fi
+  # Each spoken reply's files go a minute after it plays.
+  old="$(find "$REPO_ROOT/data/openwebui/cache/audio/speech" -type f -mmin +5 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "$old" -gt 0 ]]; then
+    fail "No saved spoken replies older than 5 minutes" "$old file(s) in data/openwebui/cache/audio/speech/ -- the cleanup function isn't running; ./scripts/stack.sh down && ./scripts/stack.sh up"
   fi
 }
 
@@ -378,7 +490,7 @@ check_acp_web_search_url() {
 }
 
 check_localhost_binding() {
-  local ports=(11434 "$WEBUI_PORT" "${GATEWAY_PORT:-8787}")
+  local ports=(11434 "$WEBUI_PORT" "${GATEWAY_PORT:-8787}" "${TTS_BASE_URL##*:}")
   [[ -n "${BRAVE_API_KEY:-}" ]] && ports+=("$BRAVE_MCP_PORT")
 
   # Every listening address must be loopback: 127.0.0.1, or [::1] (the
@@ -602,13 +714,17 @@ check_allowlist
 check_webui_ocr_models
 check_webui_vad_model
 check_whisper_model
+check_tts_model
 check_voice_cleanup
+check_event_webhooks
+check_user_audio_settings
 check_env_retired
 check_model_built
 check_gateway
 check_chat_completion
 check_openwebui
 check_openwebui_tasks
+check_tts
 check_brave
 check_acp_web_search_url
 check_localhost_binding
