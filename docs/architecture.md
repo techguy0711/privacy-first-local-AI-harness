@@ -137,7 +137,7 @@ sequenceDiagram
   G->>G: finish - request body dropped, one audit line with metadata only
 ```
 
-Endpoints: `GET /health` (no auth; backend, model, queue counts), `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings` (nomic-embed-text only; queued like chat, no system prompt), `POST|GET|DELETE /v1/jobs[/{id}]` (non-streaming chat for acp-bridge; results kept `QUEUE_RETENTION_SECONDS`). Standard requests are cancelled when the client disconnects. Nothing is written to disk except the optional audit log.
+Endpoints: `GET /health` (no auth; backend, model, queue counts), `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings` (nomic-embed-text only; queued like chat, no system prompt), `POST|GET|DELETE /v1/jobs[/{id}]` (non-streaming chat for acp-bridge; results kept `QUEUE_RETENTION_SECONDS`). A job is streamed from Ollama and put back together as the same JSON a non-streamed request returns; while it runs, its status carries `progress`, the last 6,000 characters of the reply's reasoning and text written so far. acp-bridge checks it on every poll, cancels the job when the reasoning repeats itself, and shows the new reasoning in the IDE as it comes in. Standard requests are cancelled when the client disconnects. Nothing is written to disk except the optional audit log.
 
 ## The three scripts
 

@@ -22,6 +22,913 @@ index 152ebf2..70c8bbd 100644
      }
  
      #[test]
+diff --git a/src/context.rs b/src/context.rs
+index 83bcbbd..01501c5 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -29,6 +29,16 @@
+ //! (so the backend's cached prompt prefix stays valid); when rounds were
+ //! dropped the report says so and the engine tells the model at the end of
+ //! the request (see `notes`).
++//!
++//! Shrinking changes the request near its start, and a backend that can
++//! reuse its cache only from a few checkpoints near the end of the previous
++//! prompt (llama.cpp with a sliding-window model such as Gemma 4) then reads
++//! the whole prompt again. So steps 0–2 shrink below the budget, to
++//! [`trim_target`], and so does step 3's first pass when dropping can get
++//! there; the engine keeps the result ([`fit_request`]): the next rounds
++//! send it with the new messages appended, and shrink again only once that
++//! no longer fits. The rest of step 3 and step 4 cut what the model still
++//! needs, so they stop at the budget.
+ 
+ use serde_json::Value;
+ use std::collections::{HashMap, HashSet};
+@@ -43,6 +53,9 @@ const MESSAGE_OVERHEAD_CHARS: usize = 16;
+ pub const SAFETY_MARGIN_TOKENS: u64 = 1024;
+ /// Output reservation when none is given.
+ pub const DEFAULT_REPLY_TOKENS: u64 = 4096;
++/// Share of the budget a shrink leaves free, so that several rounds can be
++/// appended before the next one (see [`trim_target`]).
++pub const TRIM_HEADROOM_PERCENT: u64 = 25;
+ /// Most recent message groups left intact by steps 1–3.
+ const RECENT_GROUPS: usize = 4;
+ /// Old tool results are cut to this many characters.
+@@ -87,6 +100,11 @@ pub fn budget_tokens(context_size: u64, reserve_tokens: Option<u64>) -> u64 {
+         .saturating_sub(SAFETY_MARGIN_TOKENS)
+ }
+ 
++/// What a shrink aims for: `budget_tokens` less [`TRIM_HEADROOM_PERCENT`].
++pub fn trim_target(budget_tokens: u64) -> u64 {
++    budget_tokens - budget_tokens * TRIM_HEADROOM_PERCENT / 100
++}
++
+ /// Estimated tokens for `chars` characters.
+ pub fn tokens_for_chars(chars: usize) -> u64 {
+     (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
+@@ -129,6 +147,12 @@ pub fn estimate_request_tokens(messages: &[Value], overhead_chars: usize) -> u64
+ /// example and older failed exchanges from the request copy. Stored history
+ /// stays untouched. Only complete single-call exchanges are transformed.
+ pub fn remove_failed_edit_examples(messages: &mut Vec<Value>) {
++    *messages = without_failed_edit_examples(messages).0;
++}
++
++/// [`remove_failed_edit_examples`], returning a copy and, for each message
++/// in it, the index of the message in `messages` it comes from.
++fn without_failed_edit_examples(messages: &[Value]) -> (Vec<Value>, Vec<usize>) {
+     let mut failed = Vec::new();
+     for i in 0..messages.len().saturating_sub(1) {
+         let Some(calls) = messages[i].get("tool_calls").and_then(Value::as_array) else { continue; };
+@@ -143,15 +167,24 @@ pub fn remove_failed_edit_examples(messages: &mut Vec<Value>) {
+         }
+     }
+     let last = failed.last().copied();
+-    for i in failed.into_iter().rev() {
++    let mut out = Vec::with_capacity(messages.len());
++    let mut origin = Vec::with_capacity(messages.len());
++    let mut i = 0;
++    while i < messages.len() {
++        if failed.binary_search(&i).is_err() {
++            out.push(messages[i].clone());
++            origin.push(i);
++            i += 1;
++            continue;
++        }
+         if Some(i) == last {
+             let text = messages[i + 1]["content"].as_str().unwrap_or("");
+-            messages[i] = serde_json::json!({"role":"assistant", "content":format!("{RECOVERY_MARK}\n{text}")});
+-            messages.remove(i + 1);
+-        } else {
+-            messages.drain(i..i + 2);
++            out.push(serde_json::json!({"role":"assistant", "content":format!("{RECOVERY_MARK}\n{text}")}));
++            origin.push(i);
+         }
++        i += 2;
+     }
++    (out, origin)
+ }
+ 
+ /// What [`fit_messages`] did.
+@@ -171,6 +204,9 @@ pub struct FitReport {
+     pub dropped: usize,
+     /// Indices (into the input) of the dropped messages, ascending.
+     pub dropped_indices: Vec<usize>,
++    /// The request is an earlier round's shrunk copy with the messages
++    /// since appended; the counts above are that shrink's.
++    pub reused: bool,
+ }
+ 
+ impl FitReport {
+@@ -336,6 +372,21 @@ pub fn mark_stale_reads(messages: &mut [Value]) -> usize {
+     n
+ }
+ 
++/// The files `messages` read, edited or wrote (by path, without repeats).
++pub fn touched_paths(messages: &[Value]) -> Vec<String> {
++    let mut paths: Vec<String> = Vec::new();
++    for m in messages {
++        for call in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
++            if let Some(p) = call_path(call, &["read_file", "edit", "write_file"]) {
++                if !paths.contains(&p) {
++                    paths.push(p);
++                }
++            }
++        }
++    }
++    paths
++}
++
+ /// Tool-call ids whose results are in `request` as they are in `history`
+ /// (a notes block may follow), i.e. what the model can still read.
+ pub fn intact_results(history: &[Value], request: &[Value]) -> HashSet<String> {
+@@ -456,6 +507,21 @@ pub fn fit_messages(
+     budget_tokens: u64,
+     protected: &[usize],
+ ) -> (Vec<Value>, FitReport) {
++    fit_messages_to(messages, overhead_chars, budget_tokens, budget_tokens, protected)
++}
++
++/// [`fit_messages`], but a request over `budget_tokens` is shrunk toward
++/// `target_tokens` by the steps that only cut old rounds (0–2, and step 3's
++/// first pass when it can reach the target); the steps after those stop at
++/// the budget.
++pub fn fit_messages_to(
++    messages: &[Value],
++    overhead_chars: usize,
++    budget_tokens: u64,
++    target_tokens: u64,
++    protected: &[usize],
++) -> (Vec<Value>, FitReport) {
++    let target_tokens = target_tokens.min(budget_tokens);
+     let mut msgs: Vec<Value> = messages.to_vec();
+     let mut sizes: Vec<usize> = msgs.iter().map(message_chars).collect();
+     let mut total: usize = overhead_chars + sizes.iter().sum::<usize>();
+@@ -487,7 +553,7 @@ pub fn fit_messages(
+     if let Some(last_user) = msgs.iter().rposition(|m| role(m) == "user") {
+         keep.push(last_user);
+     }
+-    let fits = |total: usize| tokens_for_chars(total) <= budget_tokens;
++    let fits = |total: usize, limit: u64| tokens_for_chars(total) <= limit;
+ 
+     let all_groups = groups(&msgs, start);
+     let old_count = all_groups.len().saturating_sub(RECENT_GROUPS);
+@@ -507,7 +573,7 @@ pub fn fit_messages(
+         total = total - sizes[i] + new;
+         sizes[i] = new;
+         report.superseded += 1;
+-        if fits(total) {
++        if fits(total, target_tokens) {
+             done = true;
+             break;
+         }
+@@ -515,10 +581,11 @@ pub fn fit_messages(
+ 
+     // Steps 1 (0 here: elide; 2: reasoning only) and 2 (1 here: truncate)
+     // over the given groups, leaving the results in `spare` whole; true
+-    // once it fits.
++    // once it fits `limit`.
+     let shrink = |groups: &[Vec<usize>],
+                       steps: &[u8],
+                       spare: &HashSet<usize>,
++                      limit: u64,
+                       msgs: &mut Vec<Value>,
+                       sizes: &mut Vec<usize>,
+                       total: &mut usize,
+@@ -544,7 +611,7 @@ pub fn fit_messages(
+                     let new = message_chars(&msgs[i]);
+                     *total = *total - sizes[i] + new;
+                     sizes[i] = new;
+-                    if fits(*total) {
++                    if fits(*total, limit) {
+                         return true;
+                     }
+                 }
+@@ -554,16 +621,27 @@ pub fn fit_messages(
+     };
+ 
+     if !done {
+-        done = shrink(&all_groups[..old_count], &[0, 1], &latest, &mut msgs, &mut sizes, &mut total, &mut report);
++        done = shrink(&all_groups[..old_count], &[0, 1], &latest, target_tokens, &mut msgs, &mut sizes, &mut total, &mut report);
+     }
+ 
+     // Step 3: drop whole old groups, oldest first. Before the groups that
+     // hold the latest read of a file go, the recent rounds lose their
+-    // reasoning: the reads are what edits copy old_text from.
++    // reasoning: the reads are what edits copy old_text from. The second
++    // pass cuts what the model still needs, so it stops at the budget. So
++    // does the first when even dropping every group it may drop would not
++    // reach the target: the next round would shrink again anyway.
+     let holds_latest = |g: &Vec<usize>| g.iter().any(|i| latest.contains(i));
++    let droppable: usize = all_groups[..old_count]
++        .iter()
++        .filter(|g| !holds_latest(g) && !g.iter().any(|i| keep.contains(i)))
++        .flat_map(|g| g.iter().map(|&i| sizes[i]))
++        .sum();
++    let first_limit = if fits(total - droppable, target_tokens) { target_tokens } else { budget_tokens };
+     for second in [false, true] {
++        let limit = if second { budget_tokens } else { first_limit };
++        done = done || fits(total, limit);
+         if !done && second {
+-            done = shrink(&all_groups[old_count..], &[2], &latest, &mut msgs, &mut sizes, &mut total, &mut report);
++            done = shrink(&all_groups[old_count..], &[2], &latest, limit, &mut msgs, &mut sizes, &mut total, &mut report);
+         }
+         if done {
+             break;
+@@ -577,7 +655,7 @@ pub fn fit_messages(
+                 total -= sizes[i];
+                 report.dropped += 1;
+             }
+-            if fits(total) {
++            if fits(total, limit) {
+                 done = true;
+                 break;
+             }
+@@ -586,15 +664,15 @@ pub fn fit_messages(
+ 
+     // Step 4: steps 1-2 on the recent groups too, file reads last.
+     if !done {
+-        done = shrink(&all_groups[old_count..], &[0, 1], &latest, &mut msgs, &mut sizes, &mut total, &mut report);
++        done = shrink(&all_groups[old_count..], &[0, 1], &latest, budget_tokens, &mut msgs, &mut sizes, &mut total, &mut report);
+     }
+     if !done {
+-        shrink(&all_groups[old_count..], &[0, 1], &HashSet::new(), &mut msgs, &mut sizes, &mut total, &mut report);
++        shrink(&all_groups[old_count..], &[0, 1], &HashSet::new(), budget_tokens, &mut msgs, &mut sizes, &mut total, &mut report);
+     }
+ 
+     // If recent tool traffic alone is too large, compact whole recent groups
+     // too. Protected instructions remain intact; calls/results stay paired.
+-    if !fits(total) {
++    if !fits(total, budget_tokens) {
+         for g in &all_groups[old_count..] {
+             if g.iter().any(|i| keep.contains(i)) { continue; }
+             for &i in g {
+@@ -602,7 +680,7 @@ pub fn fit_messages(
+                 total -= sizes[i];
+                 report.dropped += 1;
+             }
+-            if fits(total) { break; }
++            if fits(total, budget_tokens) { break; }
+         }
+     }
+ 
+@@ -622,6 +700,114 @@ pub fn fit_messages(
+     (out, report)
+ }
+ 
++/// The request sent last round, kept for the next ones (see
++/// [`fit_request`]).
++#[derive(Debug, Clone)]
++pub struct Trimmed {
++    /// History messages it stands for: `history[..covered]`.
++    covered: usize,
++    /// `history[covered - 1]` when it was made. A history without it there
++    /// was rewritten (trimmed), and the copy no longer applies.
++    last: Value,
++    /// The request as sent, with the blocks [`append_blocks`] added.
++    messages: Vec<Value>,
++    report: FitReport,
++    /// The latest copy of each block in `messages`, in the order
++    /// [`append_blocks`] gets them ("" for none).
++    blocks: Vec<String>,
++}
++
++/// The request for `history`, append-only between shrinks: the request in
++/// `kept` (last round's) with the messages since appended, while that fits
++/// `budget_tokens`. Messages already sent are not changed, so the backend
++/// reuses its cached prompt instead of reading it again; the new messages
++/// get the clean-up below on their own. Otherwise (first round, or too
++/// big) the whole history is cleaned up: file reads a later change made out
++/// of date are replaced ([`mark_stale_reads`]; the third value counts them)
++/// and failed edits are reduced ([`remove_failed_edit_examples`]). If that
++/// does not fit either, or the kept request was too big, it is shrunk to
++/// [`trim_target`]. Size checks count only what is sent. `kept` then holds the result, which
++/// [`append_blocks`] completes; `protected` and the report's dropped indices
++/// refer to `history`.
++pub fn fit_request(
++    history: &[Value],
++    kept: &mut Option<Trimmed>,
++    overhead_chars: usize,
++    budget_tokens: u64,
++    protected: &[usize],
++) -> (Vec<Value>, FitReport, usize) {
++    let keep = |kept: &mut Option<Trimmed>, messages: &[Value], report: &FitReport, blocks: Vec<String>| {
++        *kept = (!history.is_empty()).then(|| Trimmed {
++            covered: history.len(),
++            last: history.last().cloned().unwrap_or(Value::Null),
++            messages: messages.to_vec(),
++            report: report.clone(),
++            blocks,
++        });
++    };
++    let reusable = kept.as_ref().filter(|t| {
++        t.covered > 0 && t.covered <= history.len() && history[t.covered - 1] == t.last
++    });
++    let outgrown = reusable.is_some();
++    if let Some(t) = reusable {
++        let mut tail = history[t.covered..].to_vec();
++        let stale = mark_stale_reads(&mut tail);
++        remove_failed_edit_examples(&mut tail);
++        let mut request = t.messages.clone();
++        request.extend(tail);
++        let after_tokens = estimate_request_tokens(&request, overhead_chars);
++        if after_tokens <= budget_tokens {
++            let report = FitReport {
++                before_tokens: estimate_request_tokens(history, overhead_chars),
++                after_tokens,
++                budget_tokens,
++                reused: true,
++                ..t.report.clone()
++            };
++            let blocks = t.blocks.clone();
++            keep(kept, &request, &report, blocks);
++            return (request, report, stale);
++        }
++    }
++    let mut current = history.to_vec();
++    let stale = mark_stale_reads(&mut current);
++    let (current, origin) = without_failed_edit_examples(&current);
++    let protected: Vec<usize> =
++        protected.iter().filter_map(|p| origin.iter().position(|o| o == p)).collect();
++    // A kept request that outgrew the budget is shrunk to the target even if
++    // the history alone would still fit (the block copies it carried made
++    // the difference): it is read again in full either way, and this way
++    // the next rebuild is further off.
++    let check = if outgrown { trim_target(budget_tokens) } else { budget_tokens };
++    let (messages, mut report) =
++        fit_messages_to(&current, overhead_chars, check, trim_target(budget_tokens), &protected);
++    report.budget_tokens = budget_tokens;
++    report.dropped_indices = report.dropped_indices.iter().map(|&k| origin[k]).collect();
++    keep(kept, &messages, &report, Vec::new());
++    (messages, report, stale)
++}
++
++/// Add the engine's blocks (`blocks`, in a fixed order, "" for none) to the
++/// end of `request` from [`fit_request`], and keep the request as sent for
++/// the next round. A block the request already holds unchanged is not added
++/// again: the copy sent earlier stays where it is, so the prompt the backend
++/// has cached still matches and only new messages are read. A changed block
++/// goes at the end; the copy before it stays until the request is rebuilt.
++pub fn append_blocks(request: &mut [Value], kept: &mut Option<Trimmed>, blocks: &[String]) {
++    let mut sent = kept.as_ref().map(|t| t.blocks.clone()).unwrap_or_default();
++    sent.resize(blocks.len(), String::new());
++    for (block, sent) in blocks.iter().zip(sent.iter_mut()) {
++        if !block.is_empty() && block != sent {
++            crate::notes::append_to_last(request, block);
++            sent.clone_from(block);
++        }
++    }
++    if let Some(t) = kept {
++        t.messages = request.to_vec();
++        t.blocks = sent;
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -946,4 +1132,238 @@ mod tests {
+         assert!(report.truncated == 1 && report.fits(), "{report:?}");
+         assert_pairs_consistent(&out);
+     }
++
++    fn write_round(i: usize) -> Vec<Value> {
++        openai_round(
++            &format!("w{i}"),
++            "write_file",
++            json!({"path": format!("f{i}.txt"), "content": big(3000)}),
++            &format!("wrote 3000 bytes to f{i}.txt"),
++        )
++    }
++
++    /// The first shrink goes down to the target; the next rounds are the
++    /// same shrunk copy with the new messages appended (what a prompt cache
++    /// can reuse) until that passes the budget, and then it shrinks again.
++    #[test]
++    fn a_shrunk_request_is_extended_until_it_no_longer_fits() {
++        let budget = 10_000;
++        let mut history = conversation(write_round, 12);
++        let mut kept = None;
++        let (mut prev, report, _) = fit_request(&history, &mut kept, 0, budget, &[1]);
++        assert!(report.changed() && !report.reused, "{report:?}");
++        assert!(report.after_tokens <= trim_target(budget), "{report:?}");
++        assert!(kept.is_some());
++        let (mut extended, mut shrunk) = (0, 0);
++        for i in 12..24 {
++            history.extend(write_round(i));
++            let (out, report, _) = fit_request(&history, &mut kept, 0, budget, &[1]);
++            assert!(report.fits(), "{report:?}");
++            assert_pairs_consistent(&out);
++            if report.reused {
++                assert_eq!(out[..prev.len()], prev[..], "round {i} changed the earlier part");
++                assert_eq!(out[prev.len()..], history[history.len() - 2..]);
++                extended += 1;
++            } else {
++                assert!(report.after_tokens <= trim_target(budget), "{report:?}");
++                shrunk += 1;
++            }
++            prev = out;
++        }
++        assert!(shrunk >= 1 && extended > shrunk, "{extended} extended, {shrunk} shrunk");
++    }
++
++    /// A read that was already sent stays as it was when a later change
++    /// makes it out of date (changing it would make the backend read the
++    /// request again); the next shrink replaces it.
++    #[test]
++    fn a_sent_read_stays_until_the_next_shrink() {
++        let mut history = conversation(|_| Vec::new(), 0);
++        history.extend(openai_round("r", "read_file", json!({"path": "a.swift"}), &big(3000)));
++        let mut kept = None;
++        let (out, report, _) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        assert!(!report.changed() && !report.reused, "{report:?}");
++        let read = |m: &[Value]| m.iter().find(|x| x["tool_call_id"] == "r").cloned().unwrap();
++        assert_eq!(read(&out)["content"], big(3000));
++        history.extend(openai_round("e", "edit", json!({"path": "a.swift", "old_text": "x", "new_text": "y"}),
++            "patched a.swift (3000 bytes -> 3000 bytes)"));
++        let (next, report, stale) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        assert!(report.reused && stale == 0, "{report:?}");
++        assert_eq!(next[..out.len()], out[..], "the sent part is unchanged");
++        assert_eq!(read(&next)["content"], big(3000));
++        // Past the budget the request is rebuilt: the stale read goes.
++        for i in 0..12 {
++            history.extend(write_round(i));
++        }
++        let (out, report, stale) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        assert!(!report.reused && report.changed() && stale == 1, "{report:?}");
++        assert_eq!(read(&out)["content"], stale_marker("a.swift"));
++        // A read and a change both new this round: the read is replaced
++        // before it is ever sent.
++        history.extend(openai_round("r2", "read_file", json!({"path": "b.swift"}), &big(100)));
++        history.extend(openai_round("e2", "edit", json!({"path": "b.swift", "old_text": "x", "new_text": "y"}),
++            "patched b.swift (100 bytes -> 100 bytes)"));
++        let (out, report, stale) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        assert!(report.reused && stale == 1, "{report:?}");
++        assert_eq!(out.iter().find(|x| x["tool_call_id"] == "r2").unwrap()["content"], stale_marker("b.swift"));
++    }
++
++    /// A block goes out once and stays where it was sent; a changed one is
++    /// added at the end; a rebuild has only the latest, at the end.
++    #[test]
++    fn blocks_stay_where_they_were_sent() {
++        // (Serialized, a block's leading newline is escaped.)
++        let count = |m: &[Value], b: &str| serde_json::to_string(m).unwrap().matches(b.trim_start()).count();
++        let (v1, v2) = ("\n<file-state>a</file-state>".to_string(), "\n<file-state>a b</file-state>".to_string());
++        let mut history = conversation(|_| Vec::new(), 0);
++        history.extend(openai_round("r", "read_file", json!({"path": "a.swift"}), &big(100)));
++        let mut kept = None;
++        let (mut first, _, _) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        append_blocks(&mut first, &mut kept, &[String::new(), v1.clone()]);
++        assert!(first.last().unwrap()["content"].as_str().unwrap().ends_with(&v1));
++        history.extend(openai_round("l", "list_dir", json!({"path": "."}), "a.swift"));
++        let (mut second, report, _) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        append_blocks(&mut second, &mut kept, &[String::new(), v1.clone()]);
++        assert!(report.reused);
++        assert_eq!(second[..first.len()], first[..], "the block stays where it was sent");
++        assert_eq!(count(&second, &v1), 1);
++        history.extend(openai_round("e", "edit", json!({"path": "b.swift", "old_text": "x", "new_text": "y"}), "patched b.swift"));
++        let (mut third, _, _) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        append_blocks(&mut third, &mut kept, &[String::new(), v2.clone()]);
++        assert_eq!(third[..second.len()], second[..]);
++        assert!(third.last().unwrap()["content"].as_str().unwrap().ends_with(&v2));
++        assert_eq!((count(&third, &v1), count(&third, &v2)), (1, 1));
++        // Past the budget the request is rebuilt: one block, the latest.
++        for i in 0..12 {
++            history.extend(write_round(i));
++        }
++        let (mut rebuilt, report, _) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        append_blocks(&mut rebuilt, &mut kept, &[String::new(), v2.clone()]);
++        assert!(!report.reused && report.changed(), "{report:?}");
++        assert_eq!((count(&rebuilt, &v1), count(&rebuilt, &v2)), (0, 1));
++        assert!(rebuilt.last().unwrap()["content"].as_str().unwrap().ends_with(&v2));
++    }
++
++    fn failed_edit(id: &str, old_text: &str) -> Vec<Value> {
++        openai_round(
++            id,
++            "edit",
++            json!({"path": "a.swift", "old_text": old_text, "new_text": big(3000)}),
++            "Error: old_text not found in a.swift.",
++        )
++    }
++
++    /// Failed edits are reduced to their error before they are first sent;
++    /// an earlier reduced one stays as it was sent until the next shrink,
++    /// which keeps only the latest.
++    #[test]
++    fn failed_edits_are_reduced_when_appended() {
++        let mut history = conversation(|_| Vec::new(), 0);
++        let mut kept = None;
++        fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        history.extend(failed_edit("f1", &big(4000)));
++        let (first, report, _) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        assert!(report.reused, "{report:?}");
++        assert_eq!(first.len(), 3);
++        assert_eq!(first[2]["content"], format!("{RECOVERY_MARK}\nError: old_text not found in a.swift."));
++        history.extend(failed_edit("f2", &big(4000)));
++        let (second, report, _) = fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        assert!(report.reused, "{report:?}");
++        assert_eq!(second[..3], first[..], "the first failure stays as sent");
++        assert_eq!(second.len(), 4);
++        // Rebuilt (here: no copy kept), only the latest failure is left.
++        let (rebuilt, report, _) = fit_request(&history, &mut None, 0, 10_000, &[1]);
++        assert!(!report.reused, "{report:?}");
++        assert_eq!(rebuilt.len(), 3);
++        assert_eq!(rebuilt[2], second[3]);
++    }
++
++    /// Whether the request is shrunk depends on what is sent: the
++    /// arguments of failed edits are not.
++    #[test]
++    fn the_size_check_counts_only_what_is_sent() {
++        let mut history = conversation(write_round, 4);
++        history.extend(failed_edit("f1", &big(20_000)));
++        history.extend(failed_edit("f2", &big(20_000)));
++        let budget = 10_000;
++        assert!(estimate_request_tokens(&history, 0) > budget);
++        let (out, report, _) = fit_request(&history, &mut None, 0, budget, &[1]);
++        assert!(!report.changed() && report.fits(), "{report:?}");
++        assert_eq!(report.dropped, 0);
++        assert!(out.iter().all(|m| !m.to_string().contains(&big(20_000))));
++    }
++
++    /// Dropped indices point into the history even when failed edits were
++    /// removed before the shrink.
++    #[test]
++    fn dropped_indices_point_into_the_history() {
++        let mut history = conversation(|_| Vec::new(), 0);
++        history.extend(failed_edit("f1", "x"));
++        history.extend(failed_edit("f2", "x"));
++        for i in 0..20 {
++            history.extend(openai_round(&format!("r{i}"), "read_file", json!({"path": format!("f{i}.swift")}), &big(3000)));
++        }
++        let (out, report, _) = fit_request(&history, &mut None, 0, 10_000, &[1]);
++        assert!(report.dropped > 0 && report.fits(), "{report:?}");
++        assert_pairs_consistent(&out);
++        // The ids a message carries: its calls', or the call it answers.
++        let ids = |m: &Value| -> Vec<String> {
++            let mut v: Vec<String> = m["tool_calls"].as_array().into_iter().flatten()
++                .filter_map(|c| c["id"].as_str().map(String::from)).collect();
++            v.extend(m["tool_call_id"].as_str().map(String::from));
++            v
++        };
++        let sent: Vec<String> = out.iter().flat_map(ids).collect();
++        for (i, m) in history.iter().enumerate().skip(6) {
++            let dropped = report.dropped_indices.contains(&i);
++            for id in ids(m) {
++                assert_eq!(!sent.contains(&id), dropped, "history[{i}] ({id}) dropped={dropped}");
++            }
++        }
++        // The first failed exchange (2, 3) is removed, not dropped, and
++        // the protected request stays.
++        assert!(!report.dropped_indices.contains(&2) && !report.dropped_indices.contains(&3));
++        assert_eq!(out[1], history[1]);
++    }
++
++    #[test]
++    fn touched_paths_lists_each_file_once() {
++        let mut m = conversation(|_| Vec::new(), 0);
++        m.extend(openai_round("a", "read_file", json!({"path": "./A.swift"}), "a"));
++        m.extend(ollama_round("edit", json!({"path": "B.swift", "old_text": "x", "new_text": "y"}), "patched"));
++        m.extend(openai_round("c", "read_file", json!({"path": "A.swift"}), "a"));
++        m.extend(openai_round("d", "list_dir", json!({"path": "C"}), "x"));
++        assert_eq!(touched_paths(&m), vec!["A.swift".to_string(), "B.swift".to_string()]);
++    }
++
++    /// A history that was rewritten (trimmed) is shrunk afresh.
++    #[test]
++    fn a_rewritten_history_is_shrunk_again() {
++        let history = conversation(write_round, 12);
++        let mut kept = None;
++        fit_request(&history, &mut kept, 0, 10_000, &[1]);
++        let mut shorter = history.clone();
++        shorter.drain(2..4);
++        let (_, report, _) = fit_request(&shorter, &mut kept.clone(), 0, 10_000, &[1]);
++        assert!(!report.reused, "{report:?}");
++        let mut changed = history.clone();
++        *changed.last_mut().unwrap() = json!({"role": "tool", "tool_call_id": "w11", "content": "other"});
++        let (_, report, _) = fit_request(&changed, &mut kept, 0, 10_000, &[1]);
++        assert!(!report.reused, "{report:?}");
++    }
++
++    /// The headroom only costs old rounds: when only the latest file reads
++    /// are left to cut, the shrink stops at the budget, not the target.
++    #[test]
++    fn the_target_never_costs_the_latest_reads() {
++        let m = conversation(
++            |i| openai_round(&format!("r{i}"), "read_file", json!({"path": format!("f{i}.swift")}), &big(1500)),
++            10,
++        );
++        let budget = 9_000;
++        let (out, report) = fit_messages_to(&m, 0, budget, trim_target(budget), &[1]);
++        assert!(report.fits() && report.after_tokens > trim_target(budget), "{report:?}");
++        assert_eq!(report.dropped, 0, "{report:?}");
++        assert_eq!(out.iter().filter(|x| x["content"] == big(1500)).count(), 10);
++    }
+ }
+diff --git a/src/engine.rs b/src/engine.rs
+index 6de7950..0eb2e56 100644
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -259,6 +259,9 @@ pub fn extract_user_images_from_prompt(prompt: &Value) -> Vec<ImageBlock> {
+ pub enum Notification {
+     /// Reasoning text the model returned with one LLM round. Never empty.
+     Thought(String),
++    /// Reasoning of the reply being written, as it comes in (queued
++    /// requests); consecutive parts make one thought. Never empty.
++    ThoughtPart(String),
+     /// The bridge's own status (queue, compaction, recovery), never model
+     /// output: an ACP `notice` when the Client supports it, otherwise its
+     /// own labelled thought (see `main::handle_acp_prompt`).
+@@ -1892,6 +1895,64 @@ async fn approve_command(
+ /// Run one tool call of the model: report it to the client (start and
+ /// done), consult the guard, execute it, and add its result to the history.
+ #[allow(clippy::too_many_arguments)]
++/// The answer to a `bash` call that runs xcodebuild while the bridge builds
++/// after the final answer.
++const XCODEBUILD_REFUSED: &str = "Not run: don't run xcodebuild. After your final answer the project is built automatically, and any build errors are sent back to you to fix. Finish your changes, then give your final answer.";
++
++/// An `edit` that names no file goes to the one file the conversation
++/// already read or changed that contains its old_text exactly once
++/// (`tools::infer_edit_path`); the stored call gets that path too, so the
++/// history shows what ran. Any other call is returned unchanged.
++#[allow(clippy::too_many_arguments)]
++fn with_inferred_edit_path(
++    state: &AppState,
++    session_id: &str,
++    working_dir: &Path,
++    history: &[Value],
++    assistant_pos: Option<usize>,
++    (index, tool_call_id): (usize, &str),
++    name: &str,
++    mut args: Value,
++) -> Value {
++    let has_path = args.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
++    if name != "edit" || has_path || !args.is_object() {
++        return args;
++    }
++    let old_text = args.get("old_text").and_then(Value::as_str).unwrap_or("");
++    let Some(path) = tools::infer_edit_path(working_dir, &context::touched_paths(history), old_text) else {
++        return args;
++    };
++    info!(path = %path, "Edit named no file; using the one file read or changed so far that contains its old_text");
++    args["path"] = Value::String(path.clone());
++    let mut sessions = state.sessions_write();
++    let calls = assistant_pos
++        .and_then(|pos| sessions.get_mut(session_id)?.messages.get_mut(pos))
++        .and_then(|m| m.get_mut("tool_calls"))
++        .and_then(Value::as_array_mut);
++    if let Some(calls) = calls {
++        let k = calls
++            .iter()
++            .position(|c| c.get("id").and_then(Value::as_str) == Some(tool_call_id))
++            .or_else(|| calls.get(index).filter(|c| c.get("id").is_none()).map(|_| index));
++        if let Some(func) = k.map(|k| &mut calls[k]["function"]).filter(|f| f["name"] == "edit") {
++            match func.get("arguments").cloned() {
++                Some(Value::String(s)) => {
++                    if let Ok(mut stored @ Value::Object(_)) = serde_json::from_str::<Value>(&s) {
++                        stored["path"] = Value::String(path);
++                        func["arguments"] = Value::String(stored.to_string());
++                    }
++                }
++                Some(Value::Object(mut stored)) => {
++                    stored.insert("path".into(), Value::String(path));
++                    func["arguments"] = Value::Object(stored);
++                }
++                _ => {}
++            }
++        }
++    }
++    args
++}
++
+ async fn run_tool_call(
+     state: &AppState,
+     session_id: &str,
+@@ -1940,6 +2001,16 @@ async fn run_tool_call(
+ 
+     let mut raw_override: Option<Value> = None;
+     let decision = match turn.guard.before_call(tool_call_id, name, args) {
++        // The bridge builds after the final answer; a build of the model's
++        // own only costs a turn (and its output fills the context).
++        guards::Decision::Run
++            if name == "bash"
++                && state.config.verify.mode != verify::VerifyMode::Off
++                && tools::runs_xcodebuild(args.get("command").and_then(Value::as_str).unwrap_or("")) =>
++        {
++            info!("Refused an xcodebuild command; the project is built after the final answer");
++            guards::Decision::Answer { text: XCODEBUILD_REFUSED.into(), failed: true }
++        }
+         guards::Decision::Run if name == "bash" && state.config.agent.confirm_bash => {
+             match approve_command(state, working_dir, tool_call_id, args, turn, notify, cancel).await {
+                 Ok(()) => guards::Decision::Run,
+@@ -2273,10 +2344,10 @@ pub async fn session_prompt_with_cancel(
+         }
+         turn.guard.begin_round();
+         persist_session(state, session_id, false);
+-        let (history, working_dir, notes_now) = {
++        let (history, working_dir, notes_now, mut trimmed) = {
+             let sessions = state.sessions_read();
+             match sessions.get(session_id) {
+-                Some(s) => (s.messages.clone(), s.working_dir.clone(), s.notes.clone()),
++                Some(s) => (s.messages.clone(), s.working_dir.clone(), s.notes.clone(), s.trimmed.clone()),
+                 None => {
+                     warn!(session_id, "Session removed during prompt processing");
+                     had_error = true;
+@@ -2287,21 +2358,22 @@ pub async fn session_prompt_with_cancel(
+         };
+ 
+         // Keep the request inside the context window (the stored history
+-        // is not changed). Room is kept for the notes block that is
+-        // appended to the last message below.
++        // is not changed). Room is kept for the notes and file-state blocks
++        // added to the last message below. The request only grows at the
++        // end: last round's request (with its blocks) with the new messages
++        // appended, so the backend reuses its cached prompt instead of
++        // reading the whole conversation again. Copies of a file from before a later
++        // change, and failed edit examples, are cleaned out when the
++        // request is rebuilt to fit (see `context::fit_request`).
+         let file_state = crate::notes::file_state(&history);
+-        // A file as it was before a later successful edit never reaches the
+-        // model: it would copy old_text that no longer exists. Request copy
+-        // only; the stored history keeps the original result.
+-        let mut current = history.clone();
+-        let stale_reads = context::mark_stale_reads(&mut current);
+         let block_room = file_state.len() + if notes_enabled {
+             notes_now.block(true).map_or(0, |b| b.len()) + crate::notes::BLOCK_HEADROOM_CHARS
+         } else {
+             DROPPED_NOTE_PLAIN.len()
+         };
+-        let (mut messages, fit) = context::fit_messages(
+-            &current,
++        let (mut messages, fit, stale_reads) = context::fit_request(
++            &history,
++            &mut trimmed,
+             tool_defs_chars + block_room,
+             context_budget,
+             &[turn_user_idx],
+@@ -2340,11 +2412,11 @@ pub async fn session_prompt_with_cancel(
+         } else {
+             fit.dropped_note().then(|| DROPPED_NOTE_PLAIN.to_string())
+         };
+-        if let Some(block) = &tail_block {
+-            crate::notes::append_to_last(&mut messages, block);
+-        }
+-        if !file_state.is_empty() {
+-            crate::notes::append_to_last(&mut messages, &file_state);
++        // Added to the last message only when new or changed: a copy sent
++        // in an earlier round stays where it was (see `context::append_blocks`).
++        context::append_blocks(&mut messages, &mut trimmed, &[tail_block.unwrap_or_default(), file_state]);
++        if let Some(s) = state.sessions_write().get_mut(session_id) {
++            s.trimmed = trimmed;
+         }
+         // What the model can still see decides how the guard answers a
+         // repeated read (a pointer only to a result that is in the request).
+@@ -2354,18 +2426,27 @@ pub async fn session_prompt_with_cancel(
+             // repeating the notice each round adds nothing.
+             if !compaction_reported {
+                 compaction_reported = true;
+-                notify(Notification::Status("Compacting older context; keeping the request, the latest copy of each file read, and working notes.".into()));
++                notify(Notification::Status("Trimmed older context to fit the context window; kept the request, the latest copy of each file read, and working notes.".into()));
++            }
++            if fit.reused {
++                debug!(
++                    before = fit.before_tokens,
++                    after = fit.after_tokens,
++                    budget = fit.budget_tokens,
++                    "Reused the shrunk request with the new messages appended"
++                );
++            } else {
++                info!(
++                    before = fit.before_tokens,
++                    after = fit.after_tokens,
++                    budget = fit.budget_tokens,
++                    superseded = fit.superseded,
++                    elided = fit.elided,
++                    truncated = fit.truncated,
++                    dropped = fit.dropped,
++                    "Shrank the request to fit the context window"
++                );
+             }
+-            info!(
+-                before = fit.before_tokens,
+-                after = fit.after_tokens,
+-                budget = fit.budget_tokens,
+-                superseded = fit.superseded,
+-                elided = fit.elided,
+-                truncated = fit.truncated,
+-                dropped = fit.dropped,
+-                "Shrank the request to fit the context window"
+-            );
+         }
+         if !fit.fits() || context::estimate_request_tokens(&messages, tool_defs_chars) > context_budget {
+             warn!(
+@@ -2379,15 +2460,29 @@ pub async fn session_prompt_with_cancel(
+             break;
+         }
+ 
+-        context::remove_failed_edit_examples(&mut messages);
+         let backend = state.config.backend();
+         let options = llm::ChatOptions {
+             thinking_off: std::mem::take(&mut thinking_off_next),
+         };
+         let chat_result = if std::env::var("LLM_QUEUE").as_deref() == Ok("1") {
++            // A reply that repeats itself is cancelled while it is written
++            // (when the gateway reports it), not after it reaches max_tokens.
++            // Only repetition: a long reply may still end in a tool call.
++            let loop_check = state.config.agent.loop_check;
+             let result = llm::queued_chat(
+                 &state.config, &messages, Some(&tool_defs), options, cancel,
+                 |text| notify(Notification::Status(text)),
++                |reasoning, content| {
++                    loop_check.then(|| {
++                        crate::loopdetect::detect_repetition(reasoning)
++                            .or_else(|| crate::loopdetect::detect_repetition(content))
++                    }).flatten().map(|k| match k {
++                        crate::loopdetect::LoopKind::SentenceRepeat(s) => format!(
++                            "sentence_repeat while written: \"{}\"", s.chars().take(80).collect::<String>()),
++                        other => format!("{} while written", other.as_str()),
++                    })
++                },
++                |part| notify(Notification::ThoughtPart(part.to_string())),
+             ).await;
+             if cancel.is_cancelled() {
+                 cancelled = true;
+@@ -2416,18 +2511,20 @@ pub async fn session_prompt_with_cancel(
+                 };
+ 
+                 // Reasoning-loop check: a reply that ran into max_tokens or
+-                // that loops is discarded (never stored), and the round is
+-                // retried once with thinking off.
++                // that loops (also one cancelled while it was written, see
++                // `llm::STOPPED_EARLY`) is discarded (never stored), and the
++                // round is retried once with thinking off.
+                 if state.config.agent.loop_check {
+                     let finish = backend.extract_finish_reason(&response);
+                     let reasoning = backend.extract_reasoning(&response);
+-                    if let Some(why) = loop_trigger(
++                    let stopped = response.get(llm::STOPPED_EARLY).and_then(Value::as_str).map(str::to_string);
++                    if let Some(why) = stopped.or_else(|| loop_trigger(
+                         finish.as_deref(),
+                         reasoning.as_deref(),
+                         &raw_text,
+                         !tool_calls.is_empty(),
+                         state.config.agent.max_reasoning_chars,
+-                    ) {
++                    )) {
+                         if loop_retried {
+                             warn!(why = %why, "Reasoning loop again; ending the turn");
+                             let msg = "\n\n**Error:** the model got stuck twice in this turn (it kept repeating its reasoning, or its reply ran into max_tokens). Try again with a more specific request.".to_string();
+@@ -2454,12 +2551,15 @@ pub async fn session_prompt_with_cancel(
+                 }
+ 
+                 // Forward this round's reasoning before anything else it
+-                // produced (tool calls, retry, final text). Skipped when the
+-                // Ollama-native fallback already uses the reasoning as the
+-                // reply text, so it is not shown twice.
+-                if let Some(reasoning) = backend.extract_reasoning(&response) {
+-                    if raw_text.trim() != reasoning {
+-                        notify(Notification::Thought(reasoning));
++                // produced (tool calls, retry, final text), unless it was
++                // shown while written (`llm::REASONING_SHOWN`). Skipped when
++                // the Ollama-native fallback already uses the reasoning as
++                // the reply text, so it is not shown twice.
++                if response.get(llm::REASONING_SHOWN).is_none() {
++                    if let Some(reasoning) = backend.extract_reasoning(&response) {
++                        if raw_text.trim() != reasoning {
++                            notify(Notification::Thought(reasoning));
++                        }
+                     }
+                 }
+ 
+@@ -2544,14 +2644,15 @@ pub async fn session_prompt_with_cancel(
+                 // Execute tool calls
+                 info!(round, count = tool_calls.len(), "Executing tool calls");
+ 
+-                {
++                let assistant_pos = {
+                     let mut sessions = state.sessions_write();
+-                    if let Some(session) = sessions.get_mut(session_id) {
++                    sessions.get_mut(session_id).map(|session| {
+                         let assistant_msg =
+                             backend.format_assistant_message("", &tool_calls, &response);
+                         session.messages.push(assistant_msg);
+-                    }
+-                }
++                        session.messages.len() - 1
++                    })
++                };
+ 
+                 for (index, tc) in tool_calls.iter().enumerate() {
+                     if cancel.is_cancelled() {
+@@ -2596,6 +2697,9 @@ pub async fn session_prompt_with_cancel(
+                         info!(from = raw_name, to = %name, "Mapped an Xcode tool name");
+                     }
+                     let args = tools::normalize_args(&working_dir, &name, &args);
++                    let args = with_inferred_edit_path(
++                        state, session_id, &working_dir, &history, assistant_pos, (index, &tool_call_id), &name, args,
++                    );
+                     run_tool_call(
+                         state,
+                         session_id,
 diff --git a/src/guards.rs b/src/guards.rs
 index d28fbe8..5b7549a 100644
 --- a/src/guards.rs
@@ -54,8 +961,388 @@ index d28fbe8..5b7549a 100644
          ] {
              assert!(!is_read_only_bash(c), "{c}");
          }
+diff --git a/src/llm.rs b/src/llm.rs
+index 49d2f79..8a1c47b 100644
+--- a/src/llm.rs
++++ b/src/llm.rs
+@@ -1079,7 +1079,76 @@ fn error_chain(e: &dyn std::error::Error) -> String {
+ }
+ 
+ /// Queue-aware transport. Status is reported separately from model messages.
++/// Key of a queued reply that was cancelled while it was being written,
++/// because `stop_early` flagged what the gateway reported of it (the
++/// reasoning and text so far, which the reply then holds); the value says
++/// why.
++pub const STOPPED_EARLY: &str = "stopped_early";
++
++/// Key of a queued reply whose reasoning all went to `thinking` while it
++/// was written (see [`queued_chat`]), so it is not shown again.
++pub const REASONING_SHOWN: &str = "reasoning_shown";
++
++/// How much of a queued reply's reasoning has gone to `thinking`.
++#[derive(Default)]
++struct Shown {
++    /// Characters of the reasoning passed on (as the gateway counts them).
++    chars: usize,
++    /// Whether any text was passed on.
++    any: bool,
++}
++
++impl Shown {
++    /// Pass on the reasoning written since the last call: `tail` is its end
++    /// as reported (the gateway sends the last few thousand characters),
++    /// `total` its whole length so far. Leading whitespace is left out.
++    fn update(&mut self, tail: &str, total: usize, thinking: &impl Fn(&str)) {
++        if total <= self.chars {
++            return;
++        }
++        let tail_len = tail.chars().count();
++        let new = total - self.chars;
++        let piece: String = if new <= tail_len {
++            tail.chars().skip(tail_len - new).collect()
++        } else {
++            format!("…{tail}")
++        };
++        self.chars = total;
++        let piece = if self.any { piece.as_str() } else { piece.trim_start() };
++        if !piece.is_empty() {
++            self.any = true;
++            thinking(piece);
++        }
++    }
++}
++
++/// The reasoning of a reply as received (not trimmed).
++fn raw_reasoning(reply: &Value) -> &str {
++    let message = &reply["choices"][0]["message"];
++    ["reasoning", "reasoning_content", "thinking"]
++        .iter()
++        .filter_map(|key| message.get(*key).and_then(Value::as_str))
++        .find(|text| !text.is_empty())
++        .unwrap_or("")
++}
++
++/// The reply for a job cancelled by `stop_early`.
++fn stopped_early_reply(reasoning: &str, content: &str, why: String) -> Value {
++    let mut reply = json!({"choices": [{"index": 0, "finish_reason": "stop",
++        "message": {"role": "assistant", "content": content, "reasoning": reasoning}}]});
++    reply[STOPPED_EARLY] = Value::String(why);
++    reply
++}
++
+ /// A stable key makes submission retries safe; polling reconnects to the same job.
++/// While the job runs, a gateway that reports the reply so far (`progress`:
++/// the end of its `reasoning` and `content`) has it checked by `stop_early`
++/// on every poll; when that returns a reason, the job is cancelled and the
++/// partial reply is returned, marked with [`STOPPED_EARLY`]. The reasoning
++/// written since the last poll goes to `thinking` as it comes in; when some
++/// did, the rest follows when the job completes and the reply is marked with
++/// [`REASONING_SHOWN`].
++#[allow(clippy::too_many_arguments)]
+ pub async fn queued_chat(
+     config: &LlmConfig,
+     messages: &[Value],
+@@ -1087,6 +1156,8 @@ pub async fn queued_chat(
+     options: ChatOptions,
+     cancel: &crate::process::CancelToken,
+     status: impl Fn(String),
++    stop_early: impl Fn(&str, &str) -> Option<String>,
++    thinking: impl Fn(&str),
+ ) -> Result<Value, LlmError> {
+     let fail = |message: String| LlmError {
+         kind: LlmErrorKind::Unknown, message, status: None,
+@@ -1102,6 +1173,7 @@ pub async fn queued_chat(
+     let mut previous = String::new();
+     let mut failures = 0;
+     let mut cause = String::new();
++    let mut shown = Shown::default();
+     let work = async {
+         loop {
+             let request = if let Some(ref jid) = id {
+@@ -1138,11 +1210,33 @@ pub async fn queued_chat(
+                     if id.is_none() { return Err(fail("Queue returned no request ID".into())); }
+                 }
+                 match value["state"].as_str().unwrap_or("") {
+-                    "completed" => return Ok(value["result"].clone()),
++                    "completed" => {
++                        let mut result = value["result"].clone();
++                        if shown.any {
++                            let reasoning = raw_reasoning(&result);
++                            let rest: String = reasoning.chars().skip(shown.chars).collect();
++                            if !rest.trim_end().is_empty() {
++                                thinking(rest.trim_end());
++                            }
++                            result[REASONING_SHOWN] = Value::Bool(true);
++                        }
++                        return Ok(result);
++                    }
+                     "failed" | "cancelled" | "expired" => {
+                         return Err(fail(value["error"].as_str().unwrap_or("Request ended").into()));
+                     }
+                     "queued" | "running" => {
++                        let progress = &value["progress"];
++                        if let (Some(reasoning), Some(content)) =
++                            (progress["reasoning"].as_str(), progress["content"].as_str())
++                        {
++                            if let Some(total) = progress["reasoning_chars"].as_u64() {
++                                shown.update(reasoning, total as usize, &thinking);
++                            }
++                            if let Some(why) = stop_early(reasoning, content) {
++                                return Ok(stopped_early_reply(reasoning, content, why));
++                            }
++                        }
+                         // State changes only: a wait (and its position), then
+                         // the start after a reported wait. Running without a
+                         // wait is the normal case and not reported.
+@@ -1181,7 +1275,8 @@ pub async fn queued_chat(
+         _ = cancel.cancelled() => Err(fail("Request cancelled".into())),
+         _ = tokio::time::sleep_until(deadline) => Err(fail("Queue request deadline reached".into())),
+     };
+-    if result.is_err() {
++    let stopped = result.as_ref().is_ok_and(|reply| reply.get(STOPPED_EARLY).is_some());
++    if result.is_err() || stopped {
+         if let Some(jid) = id {
+             let _ = config.client.delete(format!("{base}/{jid}"))
+                 .bearer_auth(&config.api_key).timeout(Duration::from_secs(5)).send().await;
+@@ -1467,7 +1562,7 @@ mod tests {
+         let status = std::cell::RefCell::new(Vec::new());
+         let cancel = crate::process::CancelToken::new();
+         let result = queued_chat(&cfg, &[], None, ChatOptions::default(), &cancel,
+-            |s| status.borrow_mut().push(s)).await.unwrap();
++            |s| status.borrow_mut().push(s), |_, _| None, |_| {}).await.unwrap();
+         let keys = keys.lock().unwrap();
+         assert_eq!(keys.len(), 2);
+         assert_eq!(keys[0], keys[1]);
+@@ -1504,7 +1599,7 @@ mod tests {
+         let status = std::cell::RefCell::new(Vec::<String>::new());
+         let cancel = crate::process::CancelToken::new();
+         let result = queued_chat(&cfg, &[], None, ChatOptions::default(), &cancel,
+-            |s| status.borrow_mut().push(s)).await.unwrap();
++            |s| status.borrow_mut().push(s), |_, _| None, |_| {}).await.unwrap();
+         assert_eq!(result["choices"][0]["message"]["content"], "ok");
+         assert!(status.borrow().is_empty(), "{:?}", status.borrow());
+     }
+@@ -1526,11 +1621,119 @@ mod tests {
+         let cfg = test_config(&format!("{url}/v1"));
+         let cancel = crate::process::CancelToken::new();
+         let result = queued_chat(&cfg, &[], None, ChatOptions::default(), &cancel,
+-            |_| cancel.cancel()).await;
++            |_| cancel.cancel(), |_, _| None, |_| {}).await;
+         assert!(result.is_err());
+         assert_eq!(deleted.load(Ordering::SeqCst), 1);
+     }
+ 
++    /// Only reasoning not passed on yet goes out, without leading
++    /// whitespace; when the reported end no longer reaches back to what was
++    /// shown, that end goes out after an ellipsis.
++    #[test]
++    fn shown_passes_on_only_new_reasoning() {
++        let pieces = std::cell::RefCell::new(Vec::<String>::new());
++        let thinking = |p: &str| pieces.borrow_mut().push(p.to_string());
++        let mut shown = Shown::default();
++        shown.update("\n ", 2, &thinking);
++        shown.update("\n Plan it.", 10, &thinking);
++        shown.update("it. Then go.", 19, &thinking);
++        shown.update("it. Then go.", 19, &thinking);
++        shown.update("X", 30, &thinking);
++        assert_eq!(*pieces.borrow(), ["Plan it.", " Then go.", "…X"]);
++        assert_eq!(shown.chars, 30);
++    }
++
++    /// The reasoning a running job reports goes to `thinking` while it is
++    /// written, the rest when the job completes, and the reply is marked.
++    #[tokio::test]
++    async fn queue_shows_the_reasoning_while_it_is_written() {
++        const FULL: &str = "\n  Check the row. Then the spacing.\nThen answer.\n";
++        let polls = Arc::new(AtomicUsize::new(0));
++        let router = Router::new()
++            .route("/v1/jobs", post(|| async { Json(json!({"id":"job1", "state":"queued", "position":1})) }))
++            .route("/v1/jobs/job1", get(move || {
++                let n = polls.fetch_add(1, Ordering::SeqCst);
++                async move {
++                    let written = [3, 18, 35];
++                    match written.get(n) {
++                        Some(&k) => Json(json!({"id":"job1", "state":"running", "progress": {
++                            "reasoning": FULL.chars().take(k).collect::<String>(), "content": "",
++                            "reasoning_chars": k, "content_chars": 0}})),
++                        None => Json(json!({"id":"job1", "state":"completed",
++                            "result": {"choices":[{"message":{"content":"done", "reasoning": FULL}}]}})),
++                    }
++                }
++            }));
++        let url = serve(router).await;
++        let cfg = test_config(&format!("{url}/v1"));
++        let cancel = crate::process::CancelToken::new();
++        let pieces = std::cell::RefCell::new(Vec::<String>::new());
++        let reply = queued_chat(&cfg, &[], None, ChatOptions::default(), &cancel, |_| {}, |_, _| None,
++            |p| pieces.borrow_mut().push(p.to_string())).await.unwrap();
++        assert_eq!(reply[REASONING_SHOWN], true);
++        assert_eq!(*pieces.borrow(), ["Check the row. ", "Then the spacing.", "\nThen answer."]);
++        // A job that finishes before reporting any: shown with the reply as before.
++        let router = Router::new()
++            .route("/v1/jobs", post(|| async { Json(json!({"id":"job2", "state":"queued", "position":1})) }))
++            .route("/v1/jobs/job2", get(|| async { Json(json!({"id":"job2", "state":"completed",
++                "result": {"choices":[{"message":{"content":"done", "reasoning": FULL}}]}})) }));
++        let url = serve(router).await;
++        let cfg = test_config(&format!("{url}/v1"));
++        let reply = queued_chat(&cfg, &[], None, ChatOptions::default(), &cancel, |_| {}, |_, _| None,
++            |p| pieces.borrow_mut().push(p.to_string())).await.unwrap();
++        assert!(reply.get(REASONING_SHOWN).is_none());
++        assert_eq!(pieces.borrow().len(), 3);
++    }
++
++    /// A running job whose reported reply `stop_early` flags is cancelled at
++    /// once and comes back as the partial reply, marked; one it doesn't flag
++    /// runs to its result.
++    #[tokio::test]
++    async fn queue_stops_a_flagged_reply_while_it_is_written() {
++        use axum::extract::State;
++        let deleted = Arc::new(AtomicUsize::new(0));
++        async fn delete(State(count): State<Arc<AtomicUsize>>) -> Json<Value> {
++            count.fetch_add(1, Ordering::SeqCst);
++            Json(json!({"state":"cancelled"}))
++        }
++        let polls = Arc::new(AtomicUsize::new(0));
++        let router = Router::new()
++            .route("/v1/jobs", post(|| async { Json(json!({"id":"job1", "state":"queued", "position":1})) }))
++            .route("/v1/jobs/job1", axum::routing::delete(delete)
++                .get(move || {
++                    let n = polls.fetch_add(1, Ordering::SeqCst);
++                    async move {
++                        let reasoning = if n == 0 { "Plan the view." } else { "LOOP LOOP" };
++                        if n < 3 {
++                            Json(json!({"id":"job1", "state":"running",
++                                        "progress": {"reasoning": reasoning, "content": "", "reasoning_chars": 9, "content_chars": 0}}))
++                        } else {
++                            Json(json!({"id":"job1", "state":"completed", "result":{"choices":[{"message":{"content":"ok"}}]}}))
++                        }
++                    }
++                }))
++            .with_state(deleted.clone());
++        let url = serve(router).await;
++        let cfg = test_config(&format!("{url}/v1"));
++        let cancel = crate::process::CancelToken::new();
++        let checked = std::cell::RefCell::new(Vec::<String>::new());
++        let flag = |reasoning: &str, _: &str| {
++            checked.borrow_mut().push(reasoning.to_string());
++            reasoning.contains("LOOP").then(|| "sentence_repeat".to_string())
++        };
++        let reply = queued_chat(&cfg, &[], None, ChatOptions::default(), &cancel, |_| {}, flag, |_| {}).await.unwrap();
++        assert_eq!(reply[STOPPED_EARLY], "sentence_repeat");
++        assert_eq!(reply["choices"][0]["message"]["reasoning"], "LOOP LOOP");
++        assert_eq!(reply["choices"][0]["finish_reason"], "stop");
++        assert_eq!(*checked.borrow(), ["Plan the view.", "LOOP LOOP"]);
++        assert_eq!(deleted.load(Ordering::SeqCst), 1);
++        // Nothing flagged: the job runs to its result, and stays.
++        let reply = queued_chat(&cfg, &[], None, ChatOptions::default(), &cancel, |_| {}, |_, _| None, |_| {}).await.unwrap();
++        assert_eq!(reply["choices"][0]["message"]["content"], "ok");
++        assert!(reply.get(STOPPED_EARLY).is_none());
++        assert_eq!(deleted.load(Ordering::SeqCst), 1);
++    }
++
+     // -- pure helpers -------------------------------------------------------
+ 
+     #[test]
+diff --git a/src/main.rs b/src/main.rs
+index a61e362..b82d23d 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -872,15 +872,17 @@ async fn handle_acp_prompt(
+     // Clients receive the legacy shapes they were written against.
+     let mut thought_seq = 0u32;
+     let mut prev_was_thought = false;
++    let mut prev_was_part = false;
+     // Tool calls started but not yet finished (closed as failed below if
+     // the engine ends without finishing them).
+     let mut open_tool_calls: Vec<String> = Vec::new();
+     while let Some(notif) = notify_rx.recv().await {
+         let is_thought = match &notif {
+-            Notification::Thought(_) => true,
++            Notification::Thought(_) | Notification::ThoughtPart(_) => true,
+             Notification::Status(_) => !state.client_notices,
+             _ => false,
+         };
++        let is_part = matches!(notif, Notification::ThoughtPart(_));
+         match notif {
+             Notification::Status(text) if state.client_notices => {
+                 acp::notify_notice(&session_id, "info", &text);
+@@ -921,6 +923,23 @@ async fn handle_acp_prompt(
+                     &format!("{message_id}-thought-{thought_seq}"),
+                 )
+             }
++            Notification::ThoughtPart(text) => {
++                // The reasoning of the reply being written, as it comes in:
++                // the parts of one reply are one thought message, joined as
++                // written. A new one is separated like a new round's.
++                let text = if prev_was_part {
++                    text
++                } else {
++                    thought_seq += 1;
++                    if prev_was_thought { format!("\n\n{text}") } else { text }
++                };
++                acp::notify_thought_for(
++                    state.protocol_version,
++                    &session_id,
++                    &text,
++                    &format!("{message_id}-thought-{thought_seq}"),
++                )
++            }
+             Notification::ToolStart {
+                 id,
+                 name,
+@@ -981,6 +1000,7 @@ async fn handle_acp_prompt(
+             ),
+         }
+         prev_was_thought = is_thought;
++        prev_was_part = is_part;
+     }
+ 
+     let result = handle.await.unwrap_or_else(|_| engine::PromptResult {
+diff --git a/src/notes.rs b/src/notes.rs
+index a7c37e9..5e2dd6a 100644
+--- a/src/notes.rs
++++ b/src/notes.rs
+@@ -89,7 +89,7 @@ pub fn file_state(messages: &[Value]) -> String {
+         }
+     }
+     if entries.is_empty() { return String::new(); }
+-    format!("\n{FILE_STATE_TAG}\nLatest file evidence (not a claim that the task is complete):\n{}\nUse the current file before editing; do not replay earlier changes. Resolve reported errors before unrelated work.\n</file-state>",
++    format!("\n{FILE_STATE_TAG}\nLatest file evidence (not a claim that the task is complete):\n{}\nCopies of a file shown before its latest change may be out of date: for lines a change touched, copy old_text from that change's result, not from an earlier read. Do not replay earlier changes. Resolve reported errors before unrelated work.\n</file-state>",
+         entries.into_iter().map(|(_, e)| e).collect::<Vec<_>>().join("\n"))
+ }
+ 
+diff --git a/src/protocol.rs b/src/protocol.rs
+index 3c723b9..d57af91 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -103,6 +103,9 @@ pub struct Session {
+     pub notes: crate::notes::Notes,
+     /// Highest history index already summarized into `notes`.
+     pub summarized_upto: usize,
++    /// The shrunk request kept for the next rounds (in memory only; see
++    /// `context::fit_request`).
++    pub trimmed: Option<crate::context::Trimmed>,
+     /// Xcode's xcode-tools MCP server, when the client passed one.
+     pub xcode: Option<std::sync::Arc<crate::xcode::XcodeConn>>,
+     /// Web searches made in this session (budget) and their results by
+@@ -140,6 +143,7 @@ impl Session {
+             imports: None,
+             notes: crate::notes::Notes::default(),
+             summarized_upto: 0,
++            trimmed: None,
+             xcode: None,
+             web_searches: 0,
+             web_cache: std::collections::HashMap::new(),
+@@ -173,6 +177,7 @@ impl Session {
+             self.messages.drain(1..cut);
+             self.persisted_len = self.persisted_len.saturating_sub(removed).max(1);
+             self.history_offset += removed;
++            self.trimmed = None;
+         }
+     }
+ 
 diff --git a/src/tools.rs b/src/tools.rs
-index e959fb6..e7cb556 100644
+index e959fb6..a2107b4 100644
 --- a/src/tools.rs
 +++ b/src/tools.rs
 @@ -3,6 +3,7 @@
@@ -164,6 +1451,21 @@ index e959fb6..e7cb556 100644
                      "required": ["path"]
                  }
              }
+@@ -121,12 +200,12 @@ pub fn all_tool_definitions() -> Vec<Value> {
+             "type": "function",
+             "function": {
+                 "name": "edit",
+-                "description": "Replace one exact occurrence of old_text with new_text in a file. Fails if old_text occurs zero times or more than once.",
++                "description": "Replace one exact occurrence of old_text with new_text in a file; fails unless it occurs once. To replace a whole file, use write_file.",
+                 "parameters": {
+                     "type": "object",
+                     "properties": {
+                         "path": path("File path"),
+-                        "old_text": {"type": "string", "description": "The exact current text (must occur once)"},
++                        "old_text": {"type": "string", "description": "Only the exact current lines you change, not the code around them (must occur once)"},
+                         "new_text": {"type": "string", "description": "The replacement text"}
+                     },
+                     "required": ["path", "old_text", "new_text"]
 @@ -293,7 +372,8 @@ pub fn resolve_alias(name: &str, args: &Value) -> (String, Value) {
  /// lists files as `<Project>/MyApp/X.swift` while the cwd is the project
  /// folder: when `<first component>` does not exist in the cwd and equals the
@@ -216,7 +1518,50 @@ index e959fb6..e7cb556 100644
      } else {
          p
      }
-@@ -782,6 +876,9 @@ pub fn execute_tool_with_cancel(
+@@ -476,6 +570,42 @@ fn resolve_sandboxed_path(working_dir: &Path, relative_path: &str) -> Option<Pat
+     }
+ }
+ 
++/// For an `edit` that names no file: the one path in `candidates` (files the
++/// conversation already read or changed) whose current text contains
++/// `old_text` exactly once, and no other candidate contains it. `None` when
++/// that is not exactly one file.
++pub fn infer_edit_path(working_dir: &Path, candidates: &[String], old_text: &str) -> Option<String> {
++    if old_text.trim().is_empty() {
++        return None;
++    }
++    let mut found = None;
++    for candidate in candidates {
++        let Some(full) = resolve_sandboxed_path(working_dir, candidate) else { continue };
++        let Ok(text) = std::fs::read_to_string(full) else { continue };
++        match text.matches(old_text).count() {
++            0 => {}
++            1 if found.is_none() => found = Some(candidate.clone()),
++            _ => return None,
++        }
++    }
++    found
++}
++
++/// Whether a shell command runs `xcodebuild` as a command (also through
++/// `xcrun`, `env`, `sudo` or `time`, or as any stage of a pipeline, a
++/// sequence or a substitution).
++pub fn runs_xcodebuild(command: &str) -> bool {
++    let wrappers = ["sudo", "env", "time", "xcrun", "command", "exec", "nice", "nohup", "!"];
++    command
++        .split(|c: char| matches!(c, ';' | '|' | '&' | '\n' | '(' | ')' | '`' | '{' | '}'))
++        .any(|stage| {
++            stage
++                .split_whitespace()
++                .find(|w| !(wrappers.contains(w) || (w.contains('=') && !w.starts_with('-'))))
++                .is_some_and(|w| w.trim_matches(|c| c == '"' || c == '\'').rsplit('/').next() == Some("xcodebuild"))
++        })
++}
++
+ // ----------------------------------------------------------------------------
+ // Client-facing tool call details (ACP title / locations / rawInput / diff)
+ // ----------------------------------------------------------------------------
+@@ -782,6 +912,9 @@ pub fn execute_tool_with_cancel(
              .and_then(|v| v.as_str())
              .unwrap_or("");
          let (output, success) = run_bash(working_dir, command, cancel);
@@ -226,7 +1571,7 @@ index e959fb6..e7cb556 100644
          return ToolOutcome {
              output,
              failed: !success,
-@@ -824,9 +921,12 @@ pub fn execute_tool(working_dir: &Path, name: &str, arguments: &Value) -> String
+@@ -824,9 +957,12 @@ pub fn execute_tool(working_dir: &Path, name: &str, arguments: &Value) -> String
              let text = execute_read_file(working_dir, path);
              let offset = arguments.get("offset").and_then(|v| v.as_u64());
              let limit = arguments.get("limit").and_then(|v| v.as_u64());
@@ -240,7 +1585,7 @@ index e959fb6..e7cb556 100644
              // XcodeRead-style window: 1-based start line, line count.
              let start = offset.unwrap_or(1).max(1) as usize - 1;
              let lines: Vec<&str> = text.lines().collect();
-@@ -853,7 +953,9 @@ pub fn execute_tool(working_dir: &Path, name: &str, arguments: &Value) -> String
+@@ -853,7 +989,9 @@ pub fn execute_tool(working_dir: &Path, name: &str, arguments: &Value) -> String
                  .and_then(|v| v.as_str())
                  .unwrap_or("");
              let file_glob = arguments.get("file_glob").and_then(|v| v.as_str());
@@ -251,7 +1596,7 @@ index e959fb6..e7cb556 100644
          }
          "bash" => {
              let command = arguments
-@@ -1297,6 +1399,19 @@ fn search_dir(
+@@ -1297,6 +1435,19 @@ fn search_dir(
      }
  }
  
@@ -271,7 +1616,7 @@ index e959fb6..e7cb556 100644
  /// Execute a bash command in the working directory with a timeout.
  fn execute_bash(working_dir: &Path, command: &str) -> String {
      run_bash(working_dir, command, None).0
-@@ -1327,6 +1442,10 @@ fn run_bash(working_dir: &Path, command: &str, cancel: Option<&CancelToken>) ->
+@@ -1327,6 +1478,10 @@ fn run_bash(working_dir: &Path, command: &str, cancel: Option<&CancelToken>) ->
      let timeout = bash_timeout();
      let mut cmd = Command::new("bash");
      cmd.arg("-c").arg(command).current_dir(working_dir);
@@ -282,7 +1627,7 @@ index e959fb6..e7cb556 100644
      match process::run_command(cmd, timeout, cancel) {
          Ok(output) => {
              let mut result = String::new();
-@@ -1529,13 +1648,34 @@ fn execute_edit(working_dir: &Path, relative_path: &str, old_text: &str, new_tex
+@@ -1529,13 +1684,34 @@ fn execute_edit(working_dir: &Path, relative_path: &str, old_text: &str, new_tex
          "edit"
      );
      format!(
@@ -319,7 +1664,58 @@ index e959fb6..e7cb556 100644
  // ----------------------------------------------------------------------------
  // Web fetch
  // ----------------------------------------------------------------------------
-@@ -2235,9 +2375,15 @@ mod tests {
+@@ -2004,6 +2180,50 @@ mod tests {
+         let _ = fs::remove_dir_all(&wd);
+     }
+ 
++    #[test]
++    fn an_edit_without_a_path_goes_to_the_one_file_holding_its_text() {
++        let wd = tmpwd();
++        fs::create_dir_all(wd.join("MyApp")).unwrap();
++        fs::write(wd.join("MyApp/A.swift"), "struct A {}\nlet shared = 1\n").unwrap();
++        fs::write(wd.join("MyApp/B.swift"), "struct B {}\nlet shared = 1\nlet twice = 0\nlet twice = 0\n").unwrap();
++        let files = vec!["MyApp/A.swift".to_string(), "MyApp/B.swift".to_string(), "Missing.swift".to_string()];
++
++        assert_eq!(infer_edit_path(&wd, &files, "struct A {}").as_deref(), Some("MyApp/A.swift"));
++        assert_eq!(infer_edit_path(&wd, &files, "struct B {}\nlet shared").as_deref(), Some("MyApp/B.swift"));
++        // In two files, twice in one, nowhere, or empty: no guess.
++        assert_eq!(infer_edit_path(&wd, &files, "let shared = 1"), None);
++        assert_eq!(infer_edit_path(&wd, &files, "let twice = 0"), None);
++        assert_eq!(infer_edit_path(&wd, &files, "struct C {}"), None);
++        assert_eq!(infer_edit_path(&wd, &files, "  "), None);
++        // Only files inside the working directory are looked at.
++        assert_eq!(infer_edit_path(&wd, &["../outside.swift".to_string()], "x"), None);
++    }
++
++    #[test]
++    fn xcodebuild_is_recognized_as_a_command_only() {
++        for c in [
++            "xcodebuild -scheme MyApp build",
++            "cd MyApp && xcodebuild -showBuildSettings -proj \"Untitled Project.xcodeproj\"",
++            "xcrun xcodebuild -version",
++            "/usr/bin/xcodebuild build | tail -20",
++            "DEVELOPER_DIR=/Applications/Xcode.app xcodebuild build",
++            "time xcodebuild test; echo done",
++            "echo $(xcodebuild -version)",
++            "set -e\nxcodebuild clean",
++        ] {
++            assert!(runs_xcodebuild(c), "{c}");
++        }
++        for c in [
++            "echo xcodebuild",
++            "grep -rn xcodebuild scripts/",
++            "ls build/xcodebuild-logs",
++            "code-search \"how xcodebuild is called\"",
++            "swift build",
++        ] {
++            assert!(!runs_xcodebuild(c), "{c}");
++        }
++    }
++
+     #[test]
+     fn edit_diff_is_the_replaced_snippet() {
+         let wd = tmpwd();
+@@ -2235,9 +2455,15 @@ mod tests {
          // A real sub-folder named like the project is NOT stripped.
          fs::create_dir_all(root.join("Untitled Project")).unwrap();
          assert_eq!(normalize_path(&root, "Untitled Project/X.swift"), "Untitled Project/X.swift");
@@ -337,7 +1733,7 @@ index e959fb6..e7cb556 100644
          fs::remove_dir_all(root.join("Untitled Project")).unwrap();
          let a = normalize_args(&root, "write_file", &json!({"path": "Untitled Project/MyApp/B.swift", "content": "x"}));
          assert_eq!(a, json!({"path": "MyApp/B.swift", "content": "x"}));
-@@ -2289,6 +2435,37 @@ mod tests {
+@@ -2289,6 +2515,37 @@ mod tests {
          fs::write(wd.join("h.txt"), "x y").unwrap();
          let out = execute_tool(&wd, "edit", &json!({"path": "h.txt", "old_text": "x", "new_text": "z", "replace_all": true}));
          assert!(out.starts_with("patched"), "{out}");
@@ -376,16 +1772,428 @@ index e959fb6..e7cb556 100644
      }
  
 diff --git a/tests/tooling_test.rs b/tests/tooling_test.rs
-index 7e3e6a5..07ea991 100644
+index 7e3e6a5..3a9a82d 100644
 --- a/tests/tooling_test.rs
 +++ b/tests/tooling_test.rs
-@@ -1385,9 +1385,13 @@ async fn step8b_swift_edits_get_xcode_diagnostics() {
+@@ -33,6 +33,14 @@ pub enum Reply {
+     Delay(Duration, Box<Reply>),
+     /// Plain HTTP status with no body.
+     Status(u16),
++    /// Through the job queue (`LLM_QUEUE=1`): a job that keeps running and
++    /// reports this reasoning as written so far. Directly: a reply with this
++    /// reasoning that ran into max_tokens.
++    Looping(String),
++    /// Through the job queue: a running job that reports one more of these
++    /// pieces of reasoning as written on each poll, then the inner reply.
++    /// Directly: the inner reply.
++    Writing(Vec<String>, Box<Reply>),
+ }
+ 
+ /// Decides the reply to request number `n` (0-based) from its body.
+@@ -45,6 +53,11 @@ pub type Recorded = Arc<Mutex<Vec<Value>>>;
+ struct MockState {
+     responder: Responder,
+     recorded: Recorded,
++    /// Jobs submitted to the mock gateway queue, by id, and the ids cancelled.
++    jobs: Arc<Mutex<std::collections::HashMap<String, Reply>>>,
++    cancelled: Arc<Mutex<Vec<String>>>,
++    /// Polls of each job so far.
++    polls: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+ }
+ 
+ fn mock_router(responder: Responder) -> (Router, Recorded) {
+@@ -52,15 +65,90 @@ fn mock_router(responder: Responder) -> (Router, Recorded) {
+     let state = MockState {
+         responder,
+         recorded: Arc::clone(&recorded),
++        jobs: Arc::default(),
++        cancelled: Arc::default(),
++        polls: Arc::default(),
+     };
+     let router = Router::new()
+         .route("/v1/models", get(|| async { axum::Json(json!({"data": [{"id": "test-model"}]})) }))
+         .route("/api/tags", get(|| async { axum::Json(json!({"models": [{"name": "test-model"}]})) }))
+         .route("/v1/chat/completions", post(mock_chat))
++        .route("/v1/jobs", post(mock_submit))
++        .route("/v1/jobs/{id}", get(mock_job).delete(mock_cancel))
+         .with_state(state);
+     (router, recorded)
+ }
+ 
++/// The gateway's job queue: the reply is decided at submission, like a
++/// direct request's.
++async fn mock_submit(State(st): State<MockState>, req: Request<Body>) -> axum::response::Response {
++    let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await.unwrap();
++    let body: Value = serde_json::from_slice(&bytes).unwrap();
++    let n = {
++        let mut r = st.recorded.lock().unwrap();
++        r.push(body.clone());
++        r.len() - 1
++    };
++    let reply = (st.responder)(&body, n);
++    if let Reply::Status(code) = reply {
++        return axum::http::StatusCode::from_u16(code).unwrap().into_response();
++    }
++    let id = format!("job{n}");
++    st.jobs.lock().unwrap().insert(id.clone(), reply);
++    axum::Json(json!({"id": id, "state": "queued", "position": 1})).into_response()
++}
++
++async fn mock_job(
++    State(st): State<MockState>,
++    axum::extract::Path(id): axum::extract::Path<String>,
++) -> axum::response::Response {
++    let reply = st.jobs.lock().unwrap().get(&id).cloned();
++    let mut reply = match reply {
++        Some(r) if !st.cancelled.lock().unwrap().contains(&id) => r,
++        Some(_) => return axum::Json(json!({"id": id, "state": "cancelled", "error": "Request cancelled"})).into_response(),
++        None => return axum::http::StatusCode::NOT_FOUND.into_response(),
++    };
++    let polled = {
++        let mut polls = st.polls.lock().unwrap();
++        let n = polls.entry(id.clone()).or_insert(0);
++        *n += 1;
++        *n
++    };
++    loop {
++        match reply {
++            Reply::Delay(d, inner) => {
++                tokio::time::sleep(d).await;
++                reply = *inner;
++            }
++            Reply::Writing(pieces, _) if polled <= pieces.len() => {
++                let reasoning = pieces[..polled].concat();
++                let progress = json!({"reasoning": reasoning, "content": "",
++                                      "reasoning_chars": reasoning.chars().count(), "content_chars": 0});
++                return axum::Json(json!({"id": id, "state": "running", "progress": progress})).into_response();
++            }
++            Reply::Writing(_, inner) => reply = *inner,
++            Reply::Looping(reasoning) => {
++                let progress = json!({"reasoning": reasoning, "content": "",
++                                      "reasoning_chars": reasoning.len(), "content_chars": 0});
++                return axum::Json(json!({"id": id, "state": "running", "progress": progress})).into_response();
++            }
++            Reply::Message(message, finish) => {
++                let result = json!({"choices": [{"message": message, "finish_reason": finish}]});
++                return axum::Json(json!({"id": id, "state": "completed", "result": result})).into_response();
++            }
++            Reply::Status(code) => return axum::http::StatusCode::from_u16(code).unwrap().into_response(),
++        }
++    }
++}
++
++async fn mock_cancel(
++    State(st): State<MockState>,
++    axum::extract::Path(id): axum::extract::Path<String>,
++) -> axum::response::Response {
++    st.cancelled.lock().unwrap().push(id.clone());
++    axum::Json(json!({"id": id, "state": "cancelled"})).into_response()
++}
++
+ async fn mock_chat(State(st): State<MockState>, req: Request<Body>) -> axum::response::Response {
+     let bytes = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+         .await
+@@ -85,6 +173,12 @@ async fn mock_chat(State(st): State<MockState>, req: Request<Body>) -> axum::res
+                 return axum::Json(json!({"choices": [{"message": message, "finish_reason": finish}]}))
+                     .into_response();
+             }
++            Reply::Looping(reasoning) => {
++                let message = json!({"role": "assistant", "content": "", "reasoning": reasoning});
++                return axum::Json(json!({"choices": [{"message": message, "finish_reason": "length"}]}))
++                    .into_response();
++            }
++            Reply::Writing(_, inner) => reply = *inner,
+         }
+     }
+ }
+@@ -899,11 +993,12 @@ async fn step5_tool_rows_carry_raw_output() {
+ // ---------------------------------------------------------------------------
+ 
+ /// After a `notes` call the next request ends with a `<working-notes>`
+-/// block in its LAST message (never in the system message); the row is
+-/// `Notes: append`, kind other, no locations; a 4th call in a turn is
+-/// refused.
++/// block in its LAST message (never in the system message); while the
++/// notes stay the same that copy stays where it was sent, and changed notes
++/// go at the end again; the row is `Notes: append`, kind other, no
++/// locations; a 4th call in a turn is refused.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn step6_notes_are_shown_at_the_end_of_each_request() {
++async fn step6_notes_are_shown_at_the_end_when_they_change() {
+     let dir = fresh_dir("notes");
+     std::fs::write(dir.join("a.txt"), "x").unwrap();
+     let replies = vec![
+@@ -929,7 +1024,9 @@ async fn step6_notes_are_shown_at_the_end_of_each_request() {
+     }
+     let last = |i: usize| reqs[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+     assert!(last(1).ends_with("<working-notes>\nGoal: fix GameView.swift:44 (scene is get-only)\n</working-notes>"), "{}", last(1));
+-    assert!(last(2).starts_with("x\n\n<working-notes>"), "block appended to the tool result: {}", last(2));
++    assert_eq!(last(2), "x", "unchanged notes are not added again");
++    let msgs = |i: usize| reqs[i]["messages"].as_array().unwrap().clone();
++    assert_eq!(msgs(2)[..msgs(1).len()], msgs(1)[..], "the copy sent before stays where it was");
+     assert!(last(3).contains("Goal: fix GameView.swift:44 (scene is get-only)\na.txt holds x\n</working-notes>"));
+     let results = tool_results(reqs.last().unwrap());
+     assert!(results[3].starts_with("# Notes\nGoal:"), "{}", results[3]);
+@@ -953,8 +1050,9 @@ async fn step6_notes_are_shown_at_the_end_of_each_request() {
+ 
+ /// Under a tiny context the oldest rounds are dropped: each dropped round
+ /// is summarized exactly once into the notes ("Dropped context"), the
+-/// request ends with the dropped-context line, and the system message
+-/// stays byte-identical in every request.
++/// request that dropped them ends with the dropped-context line (later ones
++/// keep it where it was sent), and the system message stays byte-identical
++/// in every request.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn step6_dropped_rounds_are_summarized_once() {
+     let dir = fresh_dir("drops");
+@@ -977,10 +1075,9 @@ async fn step6_dropped_rounds_are_summarized_once() {
+     let reqs = recorded.lock().unwrap().clone();
+     let system0 = reqs[0]["messages"][0].clone();
+     assert!(reqs.iter().all(|q| q["messages"][0] == system0), "system message must not change");
+-    let last_req = reqs.last().unwrap()["messages"].as_array().unwrap().last().unwrap()["content"]
+-        .as_str()
+-        .unwrap()
+-        .to_string();
++    let ends = |q: &Value| q["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string();
++    assert!(reqs.iter().any(|q| ends(q).contains("Older rounds were removed to fit the context window")));
++    let last_req = reqs.last().unwrap()["messages"].to_string();
+     let shown: String = last_req.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+     assert!(last_req.contains("Older rounds were removed to fit the context window"), "{shown}");
+     let log = b.shutdown();
+@@ -999,6 +1096,219 @@ async fn step6_dropped_rounds_are_summarized_once() {
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+ 
++/// Once a request has been shrunk, the next ones are that request with the
++/// new messages appended (what Ollama's prompt cache can reuse) until it no
++/// longer fits; only then is it shrunk again. Only the previous request's
++/// last message differs: it carried the notes block.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn shrunk_requests_are_extended_until_they_no_longer_fit() {
++    let dir = fresh_dir("extend");
++    let d = dir.clone();
++    let writes: Vec<Reply> = (0..14)
++        .map(|i| {
++            tool_call(
++                &format!("c{i}"),
++                "write_file",
++                json!({"path": format!("f{i}.txt"), "content": format!("{}", i % 10).repeat(3000)}),
++            )
++        })
++        .chain([answer("done")])
++        .collect();
++    let (mut b, recorded) = Bridge::start(
++        script(writes),
++        &[
++            ("LLM_MODEL_CONTEXT", "12000"),
++            ("LLM_MAX_TOKENS", "2000"),
++            ("LLM_RESERVE_OUTPUT_TOKENS", "2000"),
++            ("LLM_INVESTIGATE_LIMIT", "0"),
++        ],
++    )
++    .await;
++    b.initialize(1);
++    let sid = b.new_session(d.to_str().unwrap(), json!([]));
++    let (_, r) = b.prompt(&sid, "write fourteen files");
++    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
++    let reqs = recorded.lock().unwrap().clone();
++    let msgs = |k: usize| reqs[k]["messages"].as_array().unwrap().clone();
++    let extends = |k: usize| {
++        let (a, b) = (msgs(k - 1), msgs(k));
++        b.len() > a.len() && a[..a.len() - 1] == b[..a.len() - 1]
++    };
++    let log = b.shutdown();
++    let shrinks = log.matches("Shrank the request").count();
++    let first = (1..reqs.len()).find(|&k| !extends(k)).expect("no request was shrunk");
++    let later: Vec<bool> = (first + 1..reqs.len()).map(extends).collect();
++    let extended = later.iter().filter(|e| **e).count();
++    assert!(later.len() >= 6, "too few rounds after the first shrink: {later:?}");
++    assert_eq!(shrinks, 1 + later.len() - extended, "a request that changes the one before is a new shrink: {later:?}");
++    assert!(extended > later.len() - extended, "{later:?}");
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// What each request sent stays as it was: a later edit of a file read
++/// earlier adds its result at the end and leaves the earlier copy alone
++/// (replacing it would make the backend read the whole request again).
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_later_edit_leaves_the_requests_already_sent_alone() {
++    let dir = fresh_dir("append-only");
++    std::fs::write(dir.join("a.swift"), "let a = 1\nlet b = 2\n").unwrap();
++    std::fs::write(dir.join("b.swift"), "let c = 1\n").unwrap();
++    let replies = vec![
++        tool_call("r", "read_file", json!({"path": "a.swift"})),
++        tool_call("e", "edit", json!({"path": "a.swift", "old_text": "let b = 2", "new_text": "let b = 3"})),
++        tool_call("l", "list_dir", json!({"path": "."})),
++        tool_call("e2", "edit", json!({"path": "b.swift", "old_text": "let c = 1", "new_text": "let c = 2"})),
++        answer("done"),
++    ];
++    let (mut b, recorded) = Bridge::start(script(replies), &[]).await;
++    b.initialize(1);
++    let sid = b.new_session(dir.to_str().unwrap(), json!([]));
++    let (_, r) = b.prompt(&sid, "change b");
++    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
++    assert_eq!(std::fs::read_to_string(dir.join("a.swift")).unwrap(), "let a = 1\nlet b = 3\n");
++    assert_eq!(std::fs::read_to_string(dir.join("b.swift")).unwrap(), "let c = 2\n");
++    let reqs = recorded.lock().unwrap().clone();
++    assert_eq!(reqs.len(), 5);
++    let msgs = |k: usize| reqs[k]["messages"].as_array().unwrap().clone();
++    // Each request is the one before plus new messages, the file-state
++    // block included: it stays where it was sent.
++    for k in 1..reqs.len() {
++        let (a, b) = (msgs(k - 1), msgs(k));
++        assert!(b.len() > a.len() && a[..] == b[..a.len()], "request {k} rewrote what was sent");
++    }
++    // A copy of the block is added only when it changes: after each edit
++    // (a.swift, then b.swift), not after the list_dir between them.
++    let blocks: Vec<usize> = (0..reqs.len())
++        .map(|k| serde_json::to_string(&msgs(k)).unwrap().matches("<file-state>").count())
++        .collect();
++    assert_eq!(blocks, [0, 0, 1, 1, 2]);
++    let last = msgs(4).last().unwrap()["content"].as_str().unwrap().to_string();
++    assert!(last.contains("a.swift: changed") && last.contains("b.swift: changed"), "{last}");
++    let read = |k: usize| msgs(k).iter().find(|m| m["tool_call_id"] == "r").unwrap()["content"].clone();
++    assert!(read(2).as_str().unwrap().contains("let b = 2"), "the read went out whole: {}", read(2));
++    assert_eq!(read(3), read(2));
++    let _ = b.shutdown();
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// An edit that names no file goes to the one file read so far that holds
++/// its old_text, and the stored call gets that path.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_edit_without_a_path_goes_to_the_file_holding_its_text() {
++    let dir = fresh_dir("edit-no-path");
++    std::fs::create_dir_all(dir.join("MyApp")).unwrap();
++    std::fs::write(dir.join("MyApp/A.swift"), "struct A {\n    let name = \"a\"\n}\n").unwrap();
++    std::fs::write(dir.join("MyApp/B.swift"), "struct B {\n    let name = \"a\"\n}\n").unwrap();
++    let replies = vec![
++        tool_call("r", "read_file", json!({"path": "MyApp/A.swift"})),
++        tool_call("e", "edit", json!({"old_text": "    let name = \"a\"", "new_text": "    let name = \"b\""})),
++        answer("done"),
++    ];
++    let (mut b, recorded) = Bridge::start(script(replies), &[]).await;
++    b.initialize(1);
++    let sid = b.new_session(dir.to_str().unwrap(), json!([]));
++    let (_, r) = b.prompt(&sid, "rename it");
++    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
++    assert!(std::fs::read_to_string(dir.join("MyApp/A.swift")).unwrap().contains("\"b\""));
++    // B.swift holds the same text but was never read: left alone.
++    assert!(std::fs::read_to_string(dir.join("MyApp/B.swift")).unwrap().contains("\"a\""));
++    let reqs = recorded.lock().unwrap().clone();
++    let messages = reqs.last().unwrap()["messages"].as_array().unwrap().clone();
++    let call = messages
++        .iter()
++        .flat_map(|m| m["tool_calls"].as_array().cloned().unwrap_or_default())
++        .find(|c| c["id"] == "e")
++        .expect("the edit call is in the history");
++    let args = match &call["function"]["arguments"] {
++        Value::String(s) => serde_json::from_str::<Value>(s).unwrap(),
++        v => v.clone(),
++    };
++    assert_eq!(args["path"], "MyApp/A.swift", "{call}");
++    let result = messages.iter().find(|m| m["tool_call_id"] == "e").unwrap();
++    assert!(result["content"].as_str().unwrap().starts_with("patched MyApp/A.swift"), "{result}");
++    let _ = b.shutdown();
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// Through the gateway's job queue, a reply whose reasoning repeats is
++/// cancelled while it is written (not at max_tokens), and the round is
++/// retried once with thinking off.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_looping_queued_reply_is_cancelled_while_written() {
++    let dir = fresh_dir("loop-early");
++    let looping = "I should check the layout of the forecast row again. ".repeat(40);
++    let replies = vec![Reply::Looping(looping), answer("Done.")];
++    let (mut b, recorded) = Bridge::start(script(replies), &[("LLM_QUEUE", "1")]).await;
++    b.initialize(1);
++    let sid = b.new_session(dir.to_str().unwrap(), json!([]));
++    let started = Instant::now();
++    let (notes, r) = b.prompt(&sid, "fix the layout");
++    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
++    assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
++    let shown: String = notes.iter().map(|n| n.to_string()).collect();
++    assert!(shown.contains("Stopped a repeating line of reasoning"), "{shown}");
++    assert!(shown.contains("Done."), "{shown}");
++    let reqs = recorded.lock().unwrap().clone();
++    assert_eq!(reqs.len(), 2, "one cancelled job and its retry");
++    assert!(reqs[0].get("reasoning_effort").is_none());
++    assert_eq!(reqs[1]["reasoning_effort"], "none", "the retry has thinking off");
++    let log = b.shutdown();
++    assert!(log.contains("while written"), "{log}");
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// While a queued reply is written, its reasoning shows in the client as it
++/// comes in, as one thought before the answer, and is not shown again when
++/// the reply ends.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn queued_reasoning_shows_while_written() {
++    let dir = fresh_dir("think-live");
++    let pieces: Vec<String> = ["Read the row. ", "Then the spacing. ", "Then answer."].map(String::from).to_vec();
++    let full = pieces.concat();
++    let done = Reply::Message(json!({"role": "assistant", "content": "Done.", "reasoning": full}), "stop");
++    let replies = vec![Reply::Writing(pieces, Box::new(done))];
++    let (mut b, _) = Bridge::start(script(replies), &[("LLM_QUEUE", "1")]).await;
++    b.initialize(1);
++    let sid = b.new_session(dir.to_str().unwrap(), json!([]));
++    let (notes, r) = b.prompt(&sid, "fix the layout");
++    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
++    let thoughts: Vec<&str> = updates(&notes, "agent_thought_chunk").iter().map(|u| u["content"]["text"].as_str().unwrap()).collect();
++    assert_eq!(thoughts, ["Read the row. ", "Then the spacing. ", "Then answer."]);
++    let kind = |n: &Value| n["params"]["update"]["sessionUpdate"].as_str().unwrap_or("").to_string();
++    let last_thought = notes.iter().rposition(|n| kind(n) == "agent_thought_chunk").unwrap();
++    let answer_at = notes.iter().position(|n| kind(n) == "agent_message_chunk").unwrap();
++    assert!(last_thought < answer_at, "the thinking comes before the answer");
++    let _ = b.shutdown();
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// While the bridge builds after the final answer, the model's own
++/// xcodebuild is answered without running it.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn xcodebuild_is_refused_while_the_bridge_builds() {
++    let dir = fresh_dir("no-xcodebuild");
++    let replies = vec![
++        tool_call("x", "bash", json!({"command": "xcodebuild -showBuildSettings -proj \"App.xcodeproj\""})),
++        answer("done"),
++    ];
++    let (mut b, recorded) = Bridge::start(script(replies), &[("LLM_VERIFY", "echo ok")]).await;
++    b.initialize(1);
++    let sid = b.new_session(dir.to_str().unwrap(), json!([]));
++    let (_, r) = b.prompt(&sid, "check the build settings");
++    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
++    let reqs = recorded.lock().unwrap().clone();
++    let result = reqs[1]["messages"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|m| m["tool_call_id"] == "x")
++        .cloned()
++        .unwrap();
++    assert!(result["content"].as_str().unwrap().starts_with("Not run: don't run xcodebuild"), "{result}");
++    let _ = b.shutdown();
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
+ // ---------------------------------------------------------------------------
+ // Step 8a: xcode-tools passthrough (the mock MCP server plays mcpbridge)
+ // ---------------------------------------------------------------------------
+@@ -1384,17 +1694,23 @@ async fn step8b_swift_edits_get_xcode_diagnostics() {
+     );
      let (notes, r) = b.prompt(&sid, "fix the scale mode");
      assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
-     let results = tool_results(recorded.lock().unwrap().last().unwrap());
+-    let results = tool_results(recorded.lock().unwrap().last().unwrap());
 -    assert_eq!(
 -        results[0],
 -        "patched MyApp/GameView.swift (2354 bytes -> 2370 bytes)\n\n[Xcode diagnostics for GameView.swift: 1 error]\nL45: Value of type 'SKView' has no member 'scaleMode'"
++    // A result can carry the <file-state> block (sent with it, and kept
++    // there); only the result itself counts here.
++    let results: Vec<String> = tool_results(recorded.lock().unwrap().last().unwrap())
++        .iter()
++        .map(|r| r.split("\n<file-state>").next().unwrap().to_string())
++        .collect();
 +    // speed.patch: the edit result also shows the changed lines.
 +    assert!(results[0].starts_with("patched MyApp/GameView.swift (2354 bytes -> 2370 bytes)\nLines 43-47 now read"), "{}", results[0]);
 +    assert!(results[0].contains("   45          skView.scaleMode = SKView.ScaleMode.fill\n"), "{}", results[0]);
@@ -396,7 +2204,15 @@ index 7e3e6a5..07ea991 100644
      );
      assert!(results[1].ends_with("[Xcode diagnostics: no errors]"), "{}", results[1]);
      assert!(!results[2].contains("Xcode diagnostics"), "{}", results[2]);
-@@ -1432,7 +1436,10 @@ async fn step8b_swift_edits_get_xcode_diagnostics() {
+-    // The last result also carries the <file-state> block (other files'
+-    // evidence); only the result itself counts here.
+-    let own = results[3].split("\n<file-state>").next().unwrap();
+-    assert!(!own.contains("Xcode diagnostics"), "ambiguous MyApp.swift: {}", results[3]);
++    assert!(!results[3].contains("Xcode diagnostics"), "ambiguous MyApp.swift: {}", results[3]);
+     // The client keeps the diff first and shows the note after it.
+     let done = updates(&notes, "tool_call_update");
+     assert_eq!(done[0]["status"], "completed");
+@@ -1432,7 +1748,10 @@ async fn step8b_swift_edits_get_xcode_diagnostics() {
      assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
      assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
      let results = tool_results(recorded.lock().unwrap().last().unwrap());

@@ -154,8 +154,8 @@ Xcode 27, Android Studio 2026.2.2 and VS Code (through the ACP Client extension)
 In the patched build (details in the patched crate's README, `build/acp-bridge/src/README.md` after a build):
 - **Build-and-fix loop**: when a turn changed files, acp-bridge builds the project before ending the turn — with Xcode's own `BuildProject` when Xcode's tools are connected, else an offline `xcodebuild` (`-disableAutomaticPackageResolution`, `CODE_SIGNING_ALLOWED=NO`, DerivedData in `~/Library/Caches/acp-bridge/DerivedData/<project>-<hash>` — outside the repo and the project, never cleaned up automatically; delete it to reclaim space) — and hands the compiler errors back to the model, up to 3 builds per turn. It never reports success for a failing build.
 - **Real Stop**: Xcode's Stop cancels the turn — the model request is aborted, a running `bash` command or build is killed (whole process group), and a running Xcode tool call is cancelled.
-- **History trimming + notes**: every request is fitted into the model's context (`LLM_MODEL_CONTEXT`): first older copies of a file the model read again, then old reasoning and the file contents in old `write_file`/`edit` arguments; old tool results are cut and the oldest rounds dropped, never the system prompt or your message. The latest read of each file is kept whole until nothing else is left to cut, because that is what `edit` copies `old_text` from. A read that a later successful edit or write of the same file made out of date is replaced in every request by a note to use that change's result or read the file again (a pre-edit copy made the model retry edits against text that no longer existed). Dropped rounds are summarized into working notes at the end of each request, and the model has a `notes` tool for its own goal/findings.
-- **No-progress guard**: duplicate reads are answered from a cache; after 6 read-only calls without a change the model is told to act, and from 14 read-only calls are refused. An edit only invalidates cached reads of the file it changed (searches and listings are refreshed after any change), so re-reading unchanged files after an edit still counts as repeating. If compaction removed the earlier result, the repeat gets it again in full and counts as an ordinary read. A reply whose reasoning loops (or hits `max_tokens`) is discarded and retried once with thinking off.
+- **History trimming + notes**: every request is fitted into the model's context (`LLM_MODEL_CONTEXT`). Between trims a request only grows at the end: each round sends the previous request unchanged with the new messages appended. That includes the file-state note and the working notes. Each goes at the end of a request when it first appears or changes, and an earlier copy stays where it was sent. Moving them to the end every round made Ollama read the model's previous reply again each round, after the first edit of a turn: 89 of the 146 s spent reading mid-turn in four Xcode conversations on 2026-11-22. With Gemma 4, changing text Ollama has already processed, further back than its last few hundred tokens, makes it read the conversation again from near the start (40–80 s at 9K–14K tokens on a 16 GB Mac), so nothing already sent is rewritten until the request no longer fits. A trim then cuts first older copies of a file the model read again, then old reasoning and the file contents in old `write_file`/`edit` arguments; old tool results are cut and the oldest rounds dropped, never the system prompt or your message. It goes down to about 75% of the budget, so the next rounds can be appended again. A request that grows past the budget only because of the note copies it carries is trimmed the same way. The size check counts only what is sent (not the arguments of failed edits). The latest read of each file is kept whole until nothing else is left to cut, because that is what `edit` copies `old_text` from. A read that a later successful edit or write of the same file made out of date is replaced, when the request is next rebuilt, by a note to use that change's result or read the file again (a pre-edit copy made the model retry edits against text that no longer existed); until then the file-state note added after each change tells the model to copy `old_text` for changed lines from the change's result. Dropped rounds are summarized into the working notes, which go at the end of the request that drops them, and the model has a `notes` tool for its own goal/findings.
+- **No-progress guard**: duplicate reads are answered from a cache; after 6 read-only calls without a change the model is told to act, and from 14 read-only calls are refused. An edit only invalidates cached reads of the file it changed (searches and listings are refreshed after any change), so re-reading unchanged files after an edit still counts as repeating. If compaction removed the earlier result, the repeat gets it again in full and counts as an ordinary read. A reply whose reasoning loops (or hits `max_tokens`) is discarded and retried once with thinking off. Through the gateway's job queue (`LLM_QUEUE=1`) the agent checks the reply on every poll while it is written and cancels the job as soon as the reasoning repeats itself, instead of waiting for `max_tokens`: in the two weeks to 2026-11-21, 15 replies ran to the limit, 18% of all generation time, and on recorded loops the check fires 1,800–4,320 characters in, about a quarter of a full reply. Only repetition stops a reply early; a long reply that doesn't repeat may still end in a tool call.
 - **Docs search**: Xcode's on-device `DocumentationSearch` is offered as `docs_search` (top 3 results, at most 4 searches per turn).
 - **Xcode diagnostics / BuildProject**: after each Swift edit, acp-bridge asks Xcode for that file's errors (`XcodeRefreshCodeIssuesInFile`) and appends them to the edit's result, so a wrong fix shows up in the same round; builds run in Xcode (shown there, Xcode's DerivedData, no competing `xcodebuild`).
 - **Brave web search with a guard**: a slim `web_search` tool, through the Brave server `./scripts/stack.sh up` starts (only while it answers; the key stays with that server, acp-bridge needs none). A privacy guard in code refuses queries containing code, paths, file names, URLs, key-like strings, or names declared in your project; 3 searches per turn, 20 per conversation.
@@ -165,6 +165,8 @@ In the patched build (details in the patched crate's README, `build/acp-bridge/s
 ### The `bash` tool
 
 As in upstream acp-bridge, the model's `bash` tool runs any shell command in the project folder, with no sandbox. The agent asks you before each one (next section), the IDE shows it, and Stop kills a running one. The agent's prompt forbids network commands there (`curl`, `wget`, `git clone`/`fetch`/`pull`/`push`, package installs), but that is an instruction to the model, not enforcement: such a command would bypass the `web_search` privacy guard. Read what you approve, and don't "Always allow" a command that reaches the network (see `docs/privacy.md`).
+
+While the agent builds after its final answer (the build-and-fix loop above), an `xcodebuild` command from the model is answered "Not run" without running it or asking you: in a 2026-11-21 Xcode session the model's own `xcodebuild`, with a mistyped flag, returned 20,000 characters of usage text that forced a trim.
 
 ### Approving commands
 
@@ -181,7 +183,7 @@ Saved prefixes are in each agent's data folder, keyed by project folder: `data/a
 
 The bridge rejects edits with identical old and new text and writes whose content already matches the file. It ends the turn after three identical unsuccessful file calls or six unsuccessful file calls since the last successful file change, even if searches occur between them. The final error includes the last failure and states that earlier changes remain incomplete and have not passed a final build. This protection applies to all supported models and does not depend on the read-only investigation limit. A stopped turn does not undo earlier edits.
 
-After a failed edit, the bridge rereads the target through its sandboxed file reader and provides bounded current content and matching locations. It also says when `old_text` failed because of a placeholder line such as `// ...` or a difference only in spacing, the two slips recorded in Xcode sessions. A `write_file` or `edit` whose new text contains one of the bridge's own placeholders (such as "[contents of … elided - call read_file for the current version]") is refused without touching the file and counts as a failed file call; in one Xcode session the model had replaced a whole file with such a placeholder. When available, Xcode supplies fresh Swift diagnostics. The next inference request omits older failed edit exchanges and replaces the latest invalid call with its recovery evidence; the stored conversation is unchanged. This prevents repeated invalid arguments from serving as examples to copy. The model must still choose a correct repair; recovery does not automatically rewrite files or guarantee a successful build.
+After a failed edit, the bridge rereads the target through its sandboxed file reader and provides bounded current content and matching locations. It also says when `old_text` failed because of a placeholder line such as `// ...` or a difference only in spacing, the two slips recorded in Xcode sessions. A `write_file` or `edit` whose new text contains one of the bridge's own placeholders (such as "[contents of … elided - call read_file for the current version]") is refused without touching the file and counts as a failed file call; in one Xcode session the model had replaced a whole file with such a placeholder. When available, Xcode supplies fresh Swift diagnostics. A failed edit's invalid call is never sent to the model: the request carries its recovery evidence instead, and an earlier failure's evidence stays as it was sent until the request is next trimmed, which keeps only the latest; the stored conversation is unchanged. This prevents repeated invalid arguments from serving as examples to copy. An `edit` that names no file goes to the one file the conversation already read or changed that contains its `old_text` exactly once, and the stored call gets that path; in a 2026-11-21 Xcode session an edit without a path cost five minutes and a rewrite. The model must still choose a correct repair; recovery does not automatically rewrite files or guarantee a successful build.
 
 Follow up in the same conversation to continue a stopped turn. Each follow-up receives fresh failure counters and the previous failure in its history. The agent instructions require rereading the affected file and correcting the failed arguments. Before inference, the bridge reserves room for the configured output limit and compacts older context as needed, keeping tool calls together with their results. History trimming saves summaries of discarded requests and activity. Ordinary original requests are protected during compaction; an oversized old request can be summarized so it does not block a shorter follow-up. Compaction is announced once per turn as bridge status (see "Status messages" below), not every round. If the current request still exceeds the estimated budget, the bridge asks for a shorter request instead of submitting it. Summaries are bounded and lossy; the agent may need to reread files. A separate compact file-state record retains the latest mutation result for up to eight files, including available Xcode diagnostics, across request compaction. It is reconstructed from stored tool results and does not depend on the model writing notes. The 4K reply allowance leaves roughly 11K tokens for input before tool schemas and prompt overhead; large whole-file writes may need smaller focused changes. Empty replies are retried twice and then reported as incomplete, never as successful empty answers.
 
@@ -194,7 +196,15 @@ named like the project, `edit` results show the changed lines so the model
 doesn't re-read the file, and a whole-file `read_file` of a file over 250
 lines returns only the lines around the latest `search_code`/`code-search`
 hits in it, once; asking again returns the whole file; `bash` finds
-`scripts/code-search` on its PATH and counts it as read-only), and includes all three hashes in the build stamp. Register `LLM_QUEUE=1` and the `LLM_TIMEOUT`
+`scripts/code-search` on its PATH and counts it as read-only; requests only
+grow at the end between trims, the file-state note and working notes
+included, see "History trimming" above; `edit`'s
+description asks for only the changed lines in `old_text` and `write_file` for
+a whole file; an `edit` without a path goes to the one file read so far that
+holds its `old_text`; `xcodebuild` from the model is refused while the agent
+builds after its final answer; with `LLM_QUEUE=1`, a reply whose reasoning
+repeats is cancelled while it is written, see "No-progress guard" above, and
+the reasoning shows in the IDE as it is written, see below), and includes all three hashes in the build stamp. Register `LLM_QUEUE=1` and the `LLM_TIMEOUT`
 printed by setup. Endpoints are `http://127.0.0.1:8787/v1` locally or
 `https://<SERVER_HOST>/v1` on a server. Keep the server API key in `.env` and
 supply it through your existing editor environment mechanism; never put it in
@@ -219,7 +229,14 @@ with a private certificate authority.
 The bridge submits a job with a stable idempotency key and polls its status. It
 reports only real waits: a job still queued when polled (with its position), and
 its start after such a wait. A job that starts at once, the usual case locally, is
-not reported. These reports stay out of the model response and tool-call history. Transient transport/server errors retry the
+not reported. While a job runs, the reasoning the gateway reports so far goes
+to the IDE as it comes in, about once a second, as one thinking block. Before
+this change the thinking appeared only once the reply was finished, so Xcode
+kept showing the last tool call, usually a file read, for the minutes the model
+spent thinking about it. Only the reasoning is shown this way: the answer text
+and tool calls still come when the reply is complete, and a reply discarded as a
+loop leaves its reasoning on screen, followed by the bridge's note that it
+stopped. These reports stay out of the model response and tool-call history. Transient transport/server errors retry the
 same submission/job, never create a second inference request. Cancellation sends
 DELETE; loss of that connection may leave work running until its server deadline.
 Results survive temporary disconnects within the gateway's retention window,
@@ -271,6 +288,46 @@ Checked in Xcode 27 beta on 2026-10-14: bridge status lines (for example the
 compaction notice) appear in the agent's thinking as separate `[acp-bridge]`
 paragraphs; see "Status messages" under [Queue and server connection](#queue-and-server-connection).
 
+Trimming and Ollama's prompt cache (2026-11-21, `coder-local`, 16 GB Mac): in
+an Xcode conversation that had grown to 58 messages, every round after
+trimming started re-read the whole prompt. From 13:11 to 13:33, 7 of 8 requests
+began with 0 cached tokens in `~/.ollama/logs/server.log` and spent 75–120 s on
+the prompt, while Xcode showed only the compaction notice. The saved history
+(71 messages by then) was replayed through the old and the new trimming: in its
+15 trimmed requests, whole-prompt re-reads went from 11 to 4, and the estimated
+re-read prompt tokens from about 270K to 86K.
+
+Where an Xcode turn's time goes (2026-11-21, 17:41–18:18, `coder-local` on a
+MacBook Air M5 with 16 GB; `server.log` and the saved history): of 36½
+minutes, the model spent 27½ writing (16,000 tokens at 8–12.5 tokens/s) and
+8½ reading prompts, 6½ of them in six whole-conversation re-reads after the
+bridge changed text it had already sent (outdated reads replaced, an earlier
+failed edit removed, and two trims, the first only because the size check
+counted the arguments of failed edits). Whole versions of `ContentView.swift`
+took 16 of the 27½ writing minutes; two of them failed (11 minutes): an
+`edit` without a path, and an `old_text` of 6,900 characters typed from memory
+with one wrong word. A quarter of everything it wrote was `old_text` retyping
+code already in the file. The build after its final answer passed. Replaying
+the conversation's 30 messages through the append-only rules gives 2 re-reads
+instead of 6 (both at trims).
+
+Where the waits after file reads go (2026-11-22, four MockWeatherApp
+conversations from 9:31 to 10:33, `coder-local` on the same Mac; `server.log` and
+the saved histories). Of 29.5 minutes of model time, the model spent 24.2 writing
+and 4.1 reading prompts. At least 85% of what it wrote was thinking. `read_file`
+itself took under a second. The waits right after a read added up to 9.5
+minutes, 42 seconds of them reading the file. The two longest (3 min 37 s and
+1 min 56 s, both after reading `ContentViewUITests.swift`) were the model typing
+the 33-line file back out with line numbers to find "line 13" from the crash
+message, then going over the same point again. Retyped file lines were 11% of the
+morning's thinking and 15% across all 460 saved replies. After the first edit of
+a turn, each round re-read the model's previous reply, 89 of the 146 s of reading
+mid-turn, because the file-state note moved to the end each round (now fixed, see
+"History trimming"). The last conversation ran at 6 tokens/s writing and 35–96
+reading, against 13–22 and 140–240 earlier. With the model loaded (about 10.5 GB
+with its draft model and image encoder), the Mac had 5% of its memory free and
+10 GB in swap.
+
 ### Command approval checks
 
 **Checked** (2026-10-27): end to end over stdio against the patched binary, for Allow, Always allow (and a second process reusing the saved prefix), Deny, Stop, a dismissed question, an IDE error, and the ACP v2 request shape. Each IDE's installed client handles the request: Xcode 27.0's `IDEIntelligenceACP` framework decodes `session/request_permission` with all four option kinds; Android Studio 2026.2's Gemini plugin (ACP Kotlin SDK 0.30.1) passes it to its own permission checker; ACP Client 0.2.0 shows the options as a quick pick titled with the command. **Checked live in Xcode 27.0** (2026-10-27): Xcode asked before `ls -la`, and the command ran once allowed. Android Studio (2026-10-28) received the request and approved `ls -la` itself, as a read-only command (see its `bash` bullet under [ACP agent in Android Studio](#acp-agent-in-android-studio-preview-macos)). **Checked live in VS Code 1.144.0** (2026-11-01, ACP Client 0.2.0): the quick pick titled with the command appeared for `cargo run --offline`; Allow ran it (it printed 42), Always allow ran it and saved `cargo run` for the project, the next `cargo run --offline` ran without asking, and Deny left `ls -la` unrun ("Not run: the user denied this command") and ended the turn.
@@ -281,6 +338,8 @@ The [release capture](privacy.md#release-capture) in `docs/privacy.md` is meant 
 
 - Inside Android Studio: a conversation through the ACP agent, its own dialog for a command that isn't read-only, and images.
 - Images in the Xcode agent.
+- The 2026-11-21 changes in a live Xcode conversation (append-only requests, the stricter `edit` description, the missing-path fallback, the `xcodebuild` refusal): how often a request in `server.log` starts again from near 0 cached tokens, how many `edit` calls carry a whole file, and whether outdated copies left in the request cause failed edits. Also how early a live loop is stopped while it is written, and whether any reply that would have recovered is stopped.
+- The 2026-11-22 changes in a live Xcode conversation: whether rounds after an edit now read only the new messages (in `server.log`, `cached n_tokens` about the previous prompt plus its reply), whether keeping notes where they were sent changes how the model uses them, and how Xcode shows the thinking as it is written.
 - Whether Xcode or Android Studio remember an "Always allow" answer themselves.
 - Android Studio's Agent tab: whether its Android docs tools reach Google while the Local Provider is selected, and whether the Local Provider works with the Google account signed out.
 - Android Studio's model providers and Xcode's plain chat with a server certificate from a private certificate authority.

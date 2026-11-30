@@ -74,7 +74,7 @@ It drops web search tools that aren't Brave-backed from every chat request, so w
 
 The shared privacy/system prompt (`prompts/system.md`) is added server-side to every chat request, followed by today's date (the gateway machine's local date, computed per request) so the model knows its training data may be out of date.
 
-Job bodies and retained results are in RAM only, never written by the gateway. Access logging is disabled; backend errors return a generic message rather than prompt-bearing response bodies. Memory and retention limits are configurable. Open WebUI and the IDE agents keep their own conversation storage, with its own retention.
+Job bodies and retained results are in RAM only, never written by the gateway; so is a running job's reply so far, which only the job's owner can read and which is dropped when the job ends. Access logging is disabled; backend errors return a generic message rather than prompt-bearing response bodies. Memory and retention limits are configurable. Open WebUI and the IDE agents keep their own conversation storage, with its own retention.
 
 Open WebUI forwards user identity only on requests authenticated with its private service credential. IDE users have personal Open WebUI keys. Public TLS and private-network access rules still apply.
 

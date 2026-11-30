@@ -246,7 +246,7 @@ Queue-aware clients use:
 | Endpoint | Action |
 |---|---|
 | `POST /v1/jobs` | Submit a chat request with `stream=false` |
-| `GET /v1/jobs/{id}` | Read status or the completed result |
+| `GET /v1/jobs/{id}` | Read status or the completed result; while running, `progress` holds the end of the reply written so far |
 | `DELETE /v1/jobs/{id}` | Cancel a queued or running request |
 
 Supply a stable `Idempotency-Key` when submitting a job. Within its retention period, repeating the same request returns the same job; reusing the key with a different request returns HTTP 409. Only the job owner can read or cancel it.

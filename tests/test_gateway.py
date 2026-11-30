@@ -369,8 +369,95 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             j = q.submit('alice', {**BODY, 'stream': True}, 'chat')
             await self.wait_for(lambda: j.state == 'failed')
             self.assertEqual(j.code, 502)
+            j = q.submit('alice', BODY, 'chat', progress=True)
+            await self.wait_for(lambda: j.state == 'failed')
+            self.assertEqual(j.code, 502)
         finally:
             await q.client.aclose()
+
+    def use_backend(self, handler):
+        q = self.app.state.queue
+        q.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(q.client.aclose)
+        return q
+
+    async def test_jobs_stream_and_show_the_reply_so_far(self):
+        # Chunks as Ollama 0.35 sends them; the arguments come in two pieces
+        # here, as other OpenAI-compatible servers send them.
+        def chunk(delta, finish=None):
+            return {'id': 'chatcmpl-1', 'object': 'chat.completion.chunk', 'created': 7, 'model': 'coder-local',
+                    'system_fingerprint': 'fp_ollama', 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
+        first = [chunk({'role': 'assistant', 'content': '', 'reasoning': 'Read the '}),
+                 chunk({'role': 'assistant', 'content': '', 'reasoning': 'file first.'})]
+        rest = [chunk({'role': 'assistant', 'content': '', 'tool_calls': [
+                    {'id': 'call_1', 'index': 0, 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"path":'}}]}),
+                chunk({'tool_calls': [{'index': 0, 'function': {'arguments': '"A.swift"}'}}]}),
+                chunk({}, 'tool_calls'),
+                {**chunk({}), 'choices': [], 'usage': {'prompt_tokens': 9, 'completion_tokens': 5, 'total_tokens': 14},
+                 'timings': {'predicted_n': 5}}]
+        sent, gate = [], asyncio.Event()
+        async def backend(request):
+            sent.append(json.loads(request.content))
+            async def lines():
+                for c in first:
+                    yield f'data: {json.dumps(c)}\n\n'.encode()
+                await gate.wait()
+                for c in rest:
+                    yield f'data: {json.dumps(c)}\n\n'.encode()
+                yield b'data: [DONE]\n\n'
+            return httpx.Response(200, content=lines())
+        q = self.use_backend(backend)
+        jid = (await self.submit()).json()['id']
+        await self.wait_for(lambda: q.jobs[jid].partial and len(q.jobs[jid].partial.get('reasoning', [])) == 2)
+        running = (await self.client.get('/v1/jobs/' + jid)).json()
+        self.assertEqual(running['state'], 'running')
+        self.assertEqual(running['progress'], {'reasoning': 'Read the file first.', 'content': '',
+                                               'reasoning_chars': 20, 'content_chars': 0})
+        self.assertTrue(sent[0]['stream'])
+        self.assertEqual(sent[0]['stream_options'], {'include_usage': True})
+        gate.set()
+        await self.wait_for(lambda: q.jobs[jid].state == 'completed')
+        done = (await self.client.get('/v1/jobs/' + jid)).json()
+        self.assertNotIn('progress', done)
+        self.assertIsNone(q.jobs[jid].partial)
+        # The JSON a non-streamed request returns (model as the gateway names it).
+        self.assertEqual(done['result'], {
+            'id': 'chatcmpl-1', 'object': 'chat.completion', 'created': 7, 'model': self.cfg.model,
+            'system_fingerprint': 'fp_ollama',
+            'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': {
+                'role': 'assistant', 'content': '', 'reasoning': 'Read the file first.',
+                'tool_calls': [{'id': 'call_1', 'index': 0, 'type': 'function',
+                                'function': {'name': 'read_file', 'arguments': '{"path":"A.swift"}'}}]}}],
+            'usage': {'prompt_tokens': 9, 'completion_tokens': 5, 'total_tokens': 14}})
+        # Standard requests are not streamed from the backend unless asked.
+        await self.client.post('/v1/chat/completions', json=BODY)
+        self.assertNotIn('stream', sent[-1])
+
+    async def test_cancelling_a_streamed_job_ends_it(self):
+        async def endless(request):
+            async def lines():
+                yield b'data: {"choices":[{"delta":{"reasoning":"again "}}]}\n\n'
+                await asyncio.Event().wait()
+            return httpx.Response(200, content=lines())
+        q = self.use_backend(endless)
+        jid = (await self.submit()).json()['id']
+        await self.wait_for(lambda: q.jobs[jid].partial)
+        self.assertEqual((await self.client.get('/v1/jobs/' + jid)).json()['progress']['reasoning'], 'again ')
+        cancelled = (await self.client.delete('/v1/jobs/' + jid)).json()
+        self.assertEqual(cancelled['state'], 'cancelled')
+        self.assertNotIn('progress', cancelled)
+        await self.wait_for(lambda: not q.running)
+        self.assertIsNone(q.jobs[jid].partial)
+
+    async def test_streamed_job_errors_end_it(self):
+        for text in ('data: {"error":{"message":"boom"}}\n\n', 'data: {"choices":[{"delta":{"content":"cut"}}]}\n\n'):
+            async def backend(request, text=text):
+                return httpx.Response(200, text=text)
+            q = self.use_backend(backend)
+            jid = (await self.submit()).json()['id']
+            await self.wait_for(lambda: q.jobs[jid].state == 'failed')
+            self.assertEqual(q.jobs[jid].code, 502)
+            self.assertIsNone(q.jobs[jid].partial)
 
 
 class LoopbackSocketTests(unittest.TestCase):

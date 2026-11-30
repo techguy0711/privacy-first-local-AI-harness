@@ -23,6 +23,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from services.config import ROOT, Settings
 
 TERMINAL = {'completed', 'failed', 'cancelled', 'expired'}
+# A running job's status carries the end of the reply written so far, enough
+# for acp-bridge's loop check (it reads the last 4,000 characters).
+PROGRESS_CHARS = 6000
 
 
 def foreign_web_search(tool):
@@ -109,6 +112,10 @@ class Job:
     size: int = 0
     task: asyncio.Task | None = None
     code: int = 200
+    # Jobs submitted to /v1/jobs: streamed from the backend, with the reply so
+    # far (text fragments by message field) in `partial` while it runs.
+    progress: bool = False
+    partial: dict | None = None
 
 
 class Queue:
@@ -131,7 +138,7 @@ class Queue:
                 if j.key:
                     self.keys.pop((j.user, j.key), None)
 
-    def submit(self, user, body, kind, key=None):
+    def submit(self, user, body, kind, key=None, progress=False):
         self.prune()
         fingerprint = hashlib.sha256(json.dumps([kind, body], sort_keys=True).encode()).hexdigest()
         if key:
@@ -148,7 +155,7 @@ class Queue:
                 or sum(j.state == 'queued' for j in pending) >= self.cfg.waiting
                 or len(self.jobs) >= self.cfg.max_jobs):
             raise HTTPException(429, 'Server busy: queue or per-user limit reached. Retry later.', headers={'Retry-After': '5'})
-        j = Job(str(uuid.uuid4()), user, body, kind, fingerprint, key)
+        j = Job(str(uuid.uuid4()), user, body, kind, fingerprint, key, progress=progress and kind == 'chat')
         self.jobs[j.id] = j
         if key:
             self.keys[user, key] = j.id
@@ -167,6 +174,7 @@ class Queue:
         first = j.state not in TERMINAL
         j.state, j.error, j.code, j.finished = state, error, code, time.monotonic()
         j.body = {}  # release source code as soon as the request ends
+        j.partial = None
         if first:
             self.audit(event='job', job=j.id, user=j.user, kind=j.kind,
                        model=self.cfg.model if j.kind == 'chat' else 'nomic-embed-text', state=state, code=code,
@@ -205,10 +213,17 @@ class Queue:
 
     def status(self, j):
         order = self.order()
-        return dict(id=j.id, state=j.state,
-                    position=(order.index(j.id) + 1 if j.id in order else None),
-                    elapsed_seconds=round(time.monotonic() - j.created),
-                    error=j.error, result=j.result if j.state == 'completed' else None)
+        status = dict(id=j.id, state=j.state,
+                      position=(order.index(j.id) + 1 if j.id in order else None),
+                      elapsed_seconds=round(time.monotonic() - j.created),
+                      error=j.error, result=j.result if j.state == 'completed' else None)
+        if j.state == 'running' and j.partial is not None:
+            texts = {k: ''.join(v) for k, v in j.partial.items()}
+            reasoning = texts.get('reasoning') or texts.get('reasoning_content') or ''
+            content = texts.get('content', '')
+            status['progress'] = dict(reasoning=reasoning[-PROGRESS_CHARS:], content=content[-PROGRESS_CHARS:],
+                                      reasoning_chars=len(reasoning), content_chars=len(content))
+        return status
 
     async def scheduler(self):
         while True:
@@ -250,6 +265,61 @@ class Queue:
         self.running.discard(jid)
         self.wakeup.set()
 
+    async def collect(self, j, response):
+        """Read a streamed chat reply for a job: what has been written so far
+        stays in j.partial for status polls (acp-bridge stops a looping reply
+        early), and the reply is returned as the JSON the same request gets
+        without streaming (checked against Ollama 0.35: the same apart from
+        ids, timestamps and cache counts)."""
+        j.partial = {}
+        first, calls, finish, usage, done = None, {}, None, None, False
+        async for line in response.aiter_lines():
+            if not line.startswith('data:'):
+                continue
+            data = line[5:].strip()
+            if not data:
+                continue
+            if data == '[DONE]':
+                done = True
+                break
+            j.size += len(data.encode())
+            if j.size > self.cfg.max_result:
+                raise ValueError('Result exceeds configured limit')
+            chunk = json.loads(data)
+            if not isinstance(chunk, dict) or 'error' in chunk or not isinstance(chunk.get('choices'), list):
+                raise ValueError('Invalid backend stream')
+            first = first or chunk
+            usage = chunk.get('usage') or usage
+            for choice in chunk['choices']:
+                for key, value in (choice.get('delta') or {}).items():
+                    if key == 'tool_calls':
+                        # Ollama sends each call whole; others send the
+                        # arguments in pieces under the same index.
+                        for call in value or []:
+                            slot = calls.setdefault(call.get('index', len(calls)), {})
+                            for k, v in call.items():
+                                if k != 'function':
+                                    slot[k] = v
+                                    continue
+                                fn = slot.setdefault('function', {})
+                                for fk, fv in (v or {}).items():
+                                    fn[fk] = fn.get(fk, '') + (fv or '') if fk == 'arguments' else fv
+                    elif key != 'role' and isinstance(value, str) and value:
+                        j.partial.setdefault(key, []).append(value)
+                finish = choice.get('finish_reason') or finish
+        if not done:
+            raise ValueError('Backend disconnected before completion')
+        message = {'role': 'assistant', 'content': ''}
+        message.update({k: ''.join(v) for k, v in j.partial.items()})
+        if calls:
+            message['tool_calls'] = [calls[k] for k in sorted(calls)]
+        result = {k: first[k] for k in ('id', 'created', 'system_fingerprint') if first and k in first}
+        result.update(object='chat.completion', model=self.cfg.model,
+                      choices=[{'index': 0, 'message': message, 'finish_reason': finish}])
+        if usage:
+            result['usage'] = usage
+        return result
+
     async def run(self, j):
         try:
             body = dict(j.body)
@@ -262,12 +332,16 @@ class Queue:
                 base, route = self.cfg.upstream, '/chat/completions'
             else:
                 base, route = self.cfg.ollama + '/v1', '/embeddings'
+            if j.progress:
+                body = {**body, 'stream': True, 'stream_options': {'include_usage': True}}
             async with asyncio.timeout(self.cfg.run_seconds):
                 async with self.client.stream('POST', base + route, json=body) as response:
                     if response.status_code >= 400:
                         self.finish(j, 'failed', f'Inference backend returned HTTP {response.status_code}', 502)
                         return
-                    if body.get('stream'):
+                    if j.progress:
+                        j.result = await self.collect(j, response)
+                    elif body.get('stream'):
                         done = False
                         async for line in response.aiter_lines():
                             if not line.startswith('data:'):
@@ -490,7 +564,7 @@ def create_app(cfg=None, transport=None):
         body = await parse(request, 'chat')
         if body.get('stream'):
             raise HTTPException(400, 'Jobs return a complete result; use stream=false')
-        j = app.state.queue.submit(identity, body, 'chat', request.headers.get('idempotency-key'))
+        j = app.state.queue.submit(identity, body, 'chat', request.headers.get('idempotency-key'), progress=True)
         return app.state.queue.status(j)
 
     @app.get('/v1/jobs/{jid}')
