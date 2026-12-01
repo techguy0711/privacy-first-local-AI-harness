@@ -180,7 +180,7 @@ Rules 6 to 8 are about how work is done here, not code.
 | `editors/acp/*.patch` | our changes to upstream acp-bridge, applied in order on the pinned tag | `setup.sh --editors` (`git apply`); no script regenerates them |
 | `tests/` | gateway, speech service, config and voice cleanup unit tests; simulated inference and speech, no models | `.venv/openwebui/bin/python -m unittest discover -s tests`; CI |
 | `.github/workflows/test.yml` | CI on each push and pull request: the unit tests with the gateway's dependencies at Open WebUI's versions, `bash -n` of the scripts, Python syntax | GitHub Actions (standard runner, free for public repositories) |
-| `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md` | how to contribute; Contributor Covenant 2.1; bug, feature and model request forms and the private security-report link; pull request checklist of the hard rules | GitHub, which shows them to people opening issues and pull requests |
+| `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md` | how to contribute; Contributor Covenant 2.1; bug, feature and model request forms; pull request checklist of the hard rules | GitHub, which shows them to people opening issues and pull requests |
 | `server-test/` | `MODE=server` in Docker on a Mac: Dockerfile, compose, `boot.sh`, Caddyfile, 8B Modelfile | `docker compose` (docs/server.md) |
 | `docs/` | `editors.md` IDE setup, the shared agent, its test record and open checks, `privacy.md` egress findings and verified env vars, `server.md` deployment and settings reference, `compliance.md`, `comparison.md`, this file | people and agents |
 
