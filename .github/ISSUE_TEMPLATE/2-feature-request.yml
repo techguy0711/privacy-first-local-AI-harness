@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest a change or an addition to the stack.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The stack stays small on purpose, and its [hard rules](https://github.com/techguy0711/privacy-first-local-AI-harness/blob/main/AGENTS.md#hard-rules) don't change: only allowlisted models, nothing reporting out, no source code in search queries, loopback only in local mode, and secrets only in `.env`. To propose a model, use the **Model request** form instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you're trying to do, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What you'd change, and which components or files it touches ([docs/architecture.md](https://github.com/techguy0711/privacy-first-local-AI-harness/blob/main/docs/architecture.md) maps them).
+  - type: textarea
+    id: additions
+    attributes:
+      label: What it adds
+      description: Any new dependency, download, outbound traffic, listening port or file outside the repository, and how it fits the hard rules.

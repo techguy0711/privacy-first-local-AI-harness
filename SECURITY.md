@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through GitHub: on this repository's **Security** tab, choose **Report a vulnerability**. Please don't open a public issue for a security problem.
+Report vulnerabilities privately through GitHub: on this repository's **Security and quality** tab, choose **Report a vulnerability**, or open the [private reporting form](https://github.com/techguy0711/privacy-first-local-AI-harness/security/advisories/new) directly. Please don't open a public issue for a security problem.
 
 Include what you found, the steps to reproduce it, the affected file or setting, and the `MODE` (`local` or `server`) you tested. Reports are handled on a best-effort basis by the maintainers. You'll get an acknowledgement, and a fix or mitigation is published in the repository with credit to you unless you ask otherwise.
 

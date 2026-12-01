@@ -1,0 +1,66 @@
+name: Model request
+description: Propose adding a model to the allowlist.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Only [allowlisted models](https://github.com/techguy0711/privacy-first-local-AI-harness/blob/main/AGENTS.md#hard-rules) may be pulled, configured or suggested anywhere in this stack, and each addition needs approval before any code changes. Models of Chinese origin, and anything derived from them through fine-tuning, merging or distillation, are excluded; AGENTS.md lists examples.
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The exact name to pull, as an Ollama tag or a Hugging Face repository and revision.
+      placeholder: gemma4:12b
+    validations:
+      required: true
+  - type: input
+    id: developer
+    attributes:
+      label: Developer
+      description: The organization that trained and released it, and where it's based.
+      placeholder: Google DeepMind
+    validations:
+      required: true
+  - type: textarea
+    id: lineage
+    attributes:
+      label: Base model and lineage
+      description: Whether it was fine-tuned, merged or distilled from another model, and which models produced its training data, with links to the model cards.
+    validations:
+      required: true
+  - type: input
+    id: license
+    attributes:
+      label: License
+      description: The license name and a link to it.
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Role
+      options:
+        - Chat (local mode)
+        - Chat (server mode)
+        - Embeddings
+        - Reranking
+        - Autocomplete
+        - Speech-to-text
+        - Text-to-speech
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What it does better than the allowlisted model for this role, and its memory and disk needs. Does it fit a Mac with 16 GB?
+    validations:
+      required: true
+  - type: checkboxes
+    id: origin
+    attributes:
+      label: Origin
+      options:
+        - label: The model is not of Chinese origin and is not derived from such a model.
+          required: true

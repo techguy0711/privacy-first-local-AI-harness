@@ -12,6 +12,10 @@ licenses:
 - editors/acp/acp-bridge.patch and editors/acp/queue.patch modify acp-bridge
   (https://github.com/BlakeHung/acp-bridge), MIT License; the patched build
   keeps acp-bridge's own license.
+- CODE_OF_CONDUCT.md is the Contributor Covenant, version 2.1
+  (https://www.contributor-covenant.org/version/2/1/code_of_conduct/),
+  Creative Commons Attribution 4.0 International License, with this
+  project's contact address added.
 
 Components that setup.sh installs (Ollama, Open WebUI, the Brave Search MCP
 server, the models) are not part of this repository and keep their own

@@ -1,0 +1,71 @@
+name: Bug report
+description: Something doesn't work as the docs describe.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you file, update to the latest `main` (the only supported version) and run `./scripts/doctor.sh`.
+
+        Remove keys, `.env` values, code you can't share and chat content from anything you paste. Report security problems [privately](https://github.com/techguy0711/privacy-first-local-AI-harness/security/advisories/new), not here.
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - local (Mac)
+        - server
+        - server-test (Docker on a Mac)
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Where it happens
+      multiple: true
+      options:
+        - setup.sh
+        - stack.sh
+        - doctor.sh
+        - Inference gateway
+        - Open WebUI
+        - Voice input or spoken replies
+        - Brave Search
+        - Xcode
+        - Android Studio
+        - VS Code
+        - Code search
+        - Docs
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The steps to reproduce it, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor.sh output
+      description: The full output of `./scripts/doctor.sh`.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant lines from `logs/` (gateway.log, openwebui.log, tts.log, brave-mcp.log) or from the IDE's agent log.
+      render: text
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: The output of `git rev-parse --short HEAD`.
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: Operating system, chip and memory, plus the IDE and its version for an IDE problem.
+      placeholder: macOS 27.2, Apple M3, 16 GB, Xcode 27.0

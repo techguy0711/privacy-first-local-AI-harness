@@ -172,7 +172,7 @@ For the shared `coder-server` deployment, see [docs/server.md](docs/server.md). 
 
 ## Project rules and privacy
 
-See [AGENTS.md](AGENTS.md) for the project rules, [docs/architecture.md](docs/architecture.md) for how the components and scripts connect, [docs/privacy.md](docs/privacy.md) for what leaves the machine and the evidence for it, [docs/editors.md](docs/editors.md) for detailed IDE setup, [docs/compliance.md](docs/compliance.md) for regulated environments (federal requirements, NIST control mapping, audit logs, sign-in), and [docs/comparison.md](docs/comparison.md) for how this stack compares to similar projects. To report a vulnerability, see [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) for the project rules, [docs/architecture.md](docs/architecture.md) for how the components and scripts connect, [docs/privacy.md](docs/privacy.md) for what leaves the machine and the evidence for it, [docs/editors.md](docs/editors.md) for detailed IDE setup, [docs/compliance.md](docs/compliance.md) for regulated environments (federal requirements, NIST control mapping, audit logs, sign-in), and [docs/comparison.md](docs/comparison.md) for how this stack compares to similar projects. To report a vulnerability, see [SECURITY.md](SECURITY.md). To contribute, see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Running the tests (no GPU needed)
 
